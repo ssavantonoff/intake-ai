@@ -1,12 +1,15 @@
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy.orm import Session
 
 from app.config import Settings
+from app.database import create_database
 from app.main import create_app
+from app.models import Conversation
 
 
 @pytest.fixture
@@ -38,3 +41,25 @@ async def client(application: FastAPI) -> AsyncIterator[AsyncClient]:
             base_url="http://testserver",
         ) as test_client:
             yield test_client
+
+
+@pytest.fixture
+def data_session(test_settings: Settings) -> Iterator[Session]:
+    engine, session_factory = create_database(test_settings.database_url)
+    try:
+        Conversation.metadata.create_all(engine)
+        with session_factory() as session:
+            yield session
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture
+def ticket_fields() -> dict[str, str]:
+    return {
+        "customer_name": "Тестовый клиент",
+        "phone": "000-000",
+        "device": "Ноутбук",
+        "description": "Устройство не включается",
+        "category": "diagnostics",
+    }
