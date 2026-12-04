@@ -15,6 +15,7 @@ from app.repositories.tickets import TicketRepository
 from app.schemas.chat import ChatHistory, ChatMessageRead, ChatReply, MessageCreate
 from app.schemas.ticket import TicketCreate, TicketDraft
 from app.security import generate_token, hash_session_token
+from app.services.device_names import quoted_device
 from app.services.phone import normalize_phone, phone_is_quoted
 
 QUESTIONS = {
@@ -198,22 +199,27 @@ def merge_extraction(
 ) -> tuple[dict[str, str], bool]:
     draft = snapshot.draft
     changes: dict[str, str] = {}
-    for field in ("customer_name", "device"):
-        item = getattr(extraction, field)
-        if (
-            item is not None and item.quote in message and item.value.casefold() in item.quote.casefold()
-            and (getattr(draft, field) is None or item.correction)
-        ):
-            changes[field] = item.value
+    name = extraction.customer_name
+    if name and name.quote in message and name.value.casefold() in name.quote.casefold() and (
+        draft.customer_name is None or name.correction
+    ):
+        changes["customer_name"] = name.value
+
+    device = extraction.device
+    if device and device.quote in message and (draft.device is None or device.correction):
+        wording = quoted_device(device.value, device.quote)
+        if wording is not None:
+            changes["device"] = wording
 
     needs_phone = snapshot.phone_needs_correction
     phone = extraction.phone
-    if phone and phone.quote in message and (draft.phone is None or needs_phone or phone.correction):
+    if phone and (draft.phone is None or needs_phone or phone.correction):
         canonical = normalize_phone(phone.value)
-        if canonical and phone_is_quoted(canonical, phone.quote):
+        quote_present = phone.quote in message
+        if canonical and quote_present and phone_is_quoted(canonical, phone.quote):
             changes["phone"] = canonical
             needs_phone = False
-        elif not canonical:
+        elif phone.correction or quote_present:
             needs_phone = True
 
     description = extraction.description

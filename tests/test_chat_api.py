@@ -107,6 +107,52 @@ async def test_single_message_creates_ticket_with_saved_confirmation(
     assert (await client.get(HISTORY)).json() == history
 
 
+@pytest.mark.parametrize(("wording", "normalized"), [
+    ("айфон 13", "iPhone 13"),
+    ("ноут асус", "ASUS ноутбук"),
+    ("ноут ASUS VivoBook 15", "ASUS ноутбук VivoBook 15"),
+])
+async def test_device_normalization_preserves_client_wording(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider, wording: str, normalized: str
+) -> None:
+    token = await bootstrap(client)
+    sentence = f"Мой {wording} треснул после падения."
+    ai.responses.append({**full_extraction(), "device": field(normalized, sentence)})
+
+    response = await send(client, token, f"Андрей, +7 (900) 000-00-01. {sentence}")
+
+    assert response.status_code == 200 and response.json()["state"] == "completed"
+    ticket = load_ticket(application, response.json()["ticket_id"])
+    assert ticket.device == wording
+
+
+@pytest.mark.parametrize(("wording", "value", "quote"), [
+    ("айфон 13", "iPhone 14", "айфон 13"),
+    ("айфон 13", "iPhone 13 Pro", "айфон 13"),
+    ("iPhone 130", "iPhone 13", "iPhone 130"),
+    ("ноут асус 14 Pro", "ASUS ноутбук Pro 14", "ноут асус 14 Pro"),
+    ("ноутбук. ASUS", "ASUS ноутбук", "ноутбук. ASUS"),
+    ("ноут асус", "Lenovo ноутбук", "ноут асус"),
+    ("айфон 13", "iPhone 13", "мой айфон 13"),
+    ("айфон" + " " * 200 + "13", "iPhone 13", "айфон" + " " * 200 + "13"),
+])
+async def test_device_normalization_rejects_unsupported_details(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider, wording: str, value: str, quote: str
+) -> None:
+    token = await bootstrap(client)
+    ai.responses.append({**full_extraction(), "device": field(value, quote)})
+
+    response = await send(
+        client, token, f"Андрей, +7 (900) 000-00-01. {wording} треснул после падения."
+    )
+
+    assert response.status_code == 200 and response.json()["state"] == "collecting"
+    assert "Какое устройство" in response.json()["message"]
+    with application.state.session_factory() as session:
+        assert "device" not in session.scalar(select(Conversation)).draft_data
+        assert session.scalar(select(func.count(Ticket.id))) == 0
+
+
 async def test_collects_and_corrects_fields_across_messages(
     client: AsyncClient, application: FastAPI, ai: FakeProvider
 ) -> None:
@@ -167,6 +213,34 @@ async def test_invalid_phone_correction_keeps_old_value_but_blocks_completion(
     response = await send(client, csrf, "9000000002")
     ticket = load_ticket(application, response.json()["ticket_id"])
     assert ticket.phone == "+79000000002"
+
+
+@pytest.mark.parametrize("quote", ["новый телефон 9000000003", "новый телефон 9000000002"])
+async def test_unconfirmed_valid_phone_correction_blocks_ticket_until_verified(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider, quote: str
+) -> None:
+    csrf = await bootstrap(client)
+    ai.responses.extend([
+        {"topic": "service", "phone": field("9000000001")},
+        {**full_extraction(), "phone": field("+79000000002", quote, correction=True)},
+        {"topic": "service"},
+        {"topic": "service", "phone": field("9000000003")},
+    ])
+    assert (await send(client, csrf, "Контакт 9000000001")).status_code == 200
+    correction = await send(
+        client, csrf, "Андрей, новый телефон 9000000003. Ноутбук Орбита треснул после падения."
+    )
+
+    assert correction.status_code == 200 and correction.json()["ticket_id"] is None
+    assert "Укажите контактный телефон" in correction.json()["message"]
+    with application.state.session_factory() as session:
+        assert session.scalar(select(Conversation)).draft_data["phone"] == "+79000000001"
+        assert session.scalar(select(func.count(Ticket.id))) == 0
+
+    assert (await send(client, csrf, "Сейчас уточню")).json()["ticket_id"] is None
+    confirmed = await send(client, csrf, "9000000003")
+    assert confirmed.status_code == 200 and confirmed.json()["state"] == "completed"
+    assert load_ticket(application, confirmed.json()["ticket_id"]).phone == "+79000000003"
 
 
 async def test_ignores_unquoted_fields_and_limits_questions(client: AsyncClient, ai: FakeProvider) -> None:

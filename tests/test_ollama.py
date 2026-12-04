@@ -33,6 +33,7 @@ async def test_ollama_sends_local_structured_chat_request(test_settings: Setting
         assert body["format"] == Extraction.model_json_schema()
         assert "tools" not in body
         assert body["messages"][0] == {"role": "system", "content": SYSTEM_PROMPT}
+        assert "Copy customer_name and device verbatim into value" in SYSTEM_PROMPT
         assert "По срокам не горит" in SYSTEM_PROMPT and "Нужно починить до завтра" in SYSTEM_PROMPT
         assert "Андрей" in body["messages"][1]["content"]
         assert body["messages"][-2:] == [
