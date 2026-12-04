@@ -4,4 +4,11 @@
 
 {% block content %}
     <h1>Панель сотрудника</h1>
+    <form id="logout-form" method="post"
+          data-endpoint="{{ url_for('logout_api') }}"
+          data-redirect="{{ url_for('login') }}"
+          data-csrf-token="{{ csrf_token }}">
+        <button type="submit">Выйти</button>
+        <p role="alert" data-error></p>
+    </form>
 {% endblock %}

@@ -10,7 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import PROJECT_ROOT, Settings
-from app.database import create_database
+from app.database import Base, create_database
 from app.models import Conversation, Ticket
 from app.repositories.conversations import ConversationRepository
 from app.repositories.tickets import TicketRepository
@@ -27,7 +27,9 @@ def test_init_command_creates_tables_and_preserves_data(test_settings: Settings)
     engine, session_factory = create_database(test_settings.database_url)
     try:
         schema = inspect(engine)
-        assert set(schema.get_table_names()) == {"conversations", "messages", "tickets", "users"}
+        assert set(schema.get_table_names()) == {
+            "conversations", "messages", "tickets", "users", "staff_sessions"
+        }
         assert {index["name"] for index in schema.get_indexes("tickets")} == {
             "ix_tickets_status_created_id", "ix_tickets_created_id"
         }
@@ -44,6 +46,34 @@ def test_init_command_creates_tables_and_preserves_data(test_settings: Settings)
             user = UserRepository(session).get_by_username("operator")
             assert user is not None
             assert user.password_hash == "test-hash"
+    finally:
+        engine.dispose()
+
+
+def test_init_adds_sessions_to_existing_database_without_losing_tickets(
+    test_settings: Settings, ticket_fields: dict[str, str]
+) -> None:
+    engine, session_factory = create_database(test_settings.database_url)
+    try:
+        existing_names = {"conversations", "messages", "tickets", "users"}
+        Base.metadata.create_all(engine, tables=[Base.metadata.tables[name] for name in existing_names])
+        assert set(inspect(engine).get_table_names()) == existing_names
+        with session_factory.begin() as session:
+            conversation_id = ConversationRepository(session).create().id
+            data = TicketCreate(conversation_id=conversation_id, **ticket_fields)
+            ticket_id = TicketRepository(session).create(data).id
+
+        command = [sys.executable, "-m", "app.init_db"]
+        environment = {**os.environ, "DATABASE_URL": test_settings.database_url}
+        for _ in range(2):
+            subprocess.run(command, cwd=PROJECT_ROOT, env=environment, check=True, timeout=15)
+
+        assert set(inspect(engine).get_table_names()) == existing_names | {"staff_sessions"}
+        with session_factory() as session:
+            ticket = TicketRepository(session).get_by_id(ticket_id)
+            assert ticket is not None
+            assert ticket.conversation_id == conversation_id
+            assert ticket.description == ticket_fields["description"]
     finally:
         engine.dispose()
 
