@@ -20,7 +20,7 @@ from app.services.phone import normalize_phone, phone_is_quoted
 
 QUESTIONS = {
     "device": "Какое устройство требует обслуживания?",
-    "description": "Что с ним произошло и как проявляется проблема?",
+    "description": "Что произошло с устройством и как проявляется неисправность?",
     "customer_name": "Как к вам обращаться?",
     "phone": "Укажите контактный телефон, например +7 (900) 123-45-67.",
     "category": "Вам нужен ремонт, диагностика, обслуживание, консультация или другой вид помощи?",
@@ -211,7 +211,7 @@ def merge_extraction(
         if wording is not None:
             changes["device"] = wording
 
-    needs_phone = snapshot.phone_needs_correction
+    needs_phone = snapshot.phone_needs_correction or extraction.phone_correction_pending
     phone = extraction.phone
     if phone and (draft.phone is None or needs_phone or phone.correction):
         canonical = normalize_phone(phone.value)

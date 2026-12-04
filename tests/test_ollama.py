@@ -53,6 +53,21 @@ async def test_ollama_sends_local_structured_chat_request(test_settings: Setting
     assert result.priority is not None and result.priority.value == "low"
 
 
+def test_prompt_example_has_exact_evidence_for_damage_and_symptom() -> None:
+    example = "Вчера уронил айфон 13, теперь экран полосит. Нужно починить до завтра"
+    output = Extraction.model_validate_json(SYSTEM_PROMPT.split("\nExample output: ")[1])
+    assert f"«{example}»" in SYSTEM_PROMPT
+    assert output.model_fields_set == {"topic", "device", "description", "category", "priority"}
+    assert output.topic == "service"
+    assert output.device is not None and output.device.value == "айфон 13"
+    assert output.description is not None
+    assert output.description.quote == "Вчера уронил айфон 13, теперь экран полосит"
+    assert output.category is not None and output.category.value == "repair"
+    assert output.priority is not None and output.priority.value == "high"
+    for part in (output.device, output.description, output.category, output.priority):
+        assert part.quote in example and not part.correction
+
+
 def test_generation_schema_has_plain_types_and_covers_extraction_fields() -> None:
     schema = OLLAMA_GENERATION_SCHEMA
     serialized = json.dumps(schema)
@@ -70,6 +85,56 @@ def grammar_error() -> httpx.Response:
     return httpx.Response(400, json={"error": json.dumps({
         "error": {"message": "Failed to initialize samplers: failed to parse grammar"}
     })})
+
+
+@pytest.mark.parametrize(("fallback", "empty_quote"), [(False, ""), (True, None)])
+@pytest.mark.anyio
+async def test_ollama_normalizes_empty_qwen_fields(
+    fallback: bool, empty_quote: str | None, test_settings: Settings
+) -> None:
+    def respond(request):
+        if fallback and json.loads(request.content)["format"] != "json":
+            return grammar_error()
+        fields = {
+            "topic": "service",
+            "customer_name": {"quote": empty_quote, "value": ""},
+            "phone": {"quote": empty_quote, "value": ""},
+            "device": {"quote": "айфон 13", "value": "айфон 13"},
+            "description": {"quote": "Вчера уронил айфон 13, теперь экран полосит"},
+            "category": {"quote": "уронил айфон 13", "value": "repair"},
+            "priority": {"quote": "Нужно починить до завтра", "value": "high"},
+        }
+        return httpx.Response(200, json={"message": {"content": json.dumps(fields)}})
+
+    async with httpx.AsyncClient(
+        base_url=str(test_settings.ollama_url), transport=httpx.MockTransport(respond)
+    ) as client:
+        result = await OllamaProvider(test_settings, client).extract(
+            "Вчера уронил айфон 13, теперь экран полосит. Нужно починить до завтра",
+            history=[], draft=TicketDraft(),
+        )
+
+    assert result.model_fields_set == {"topic", "device", "description", "category", "priority"}
+    assert result.device is not None and result.device.value == "айфон 13"
+    assert result.description is not None and "экран полосит" in result.description.quote
+    assert result.category is not None and result.category.value == "repair"
+    assert result.priority is not None and result.priority.value == "high"
+    assert not result.phone_correction_pending
+
+
+@pytest.mark.parametrize("fields", [
+    {"phone": {"quote": None, "value": "+79000000001"}},
+    {"phone": {"quote": "", "value": 0}},
+    {"phone": {"quote": None, "value": 0, "correction": True}},
+    {"phone": {"quote": None, "value": "x" * 33, "correction": True}},
+    {"phone": {"quote": "", "value": "", "correction": False, "unexpected": ""}},
+    {"customer_name": {"quote": "", "value": "", "correction": True}},
+    {"description": {"quote": "", "value": ""}},
+    {"unknown_field": {"quote": "", "value": ""}},
+])
+def test_extraction_rejects_malformed_fields_with_empty_parts(fields: dict) -> None:
+    with pytest.raises(ValidationError):
+        Extraction.model_validate_json(json.dumps({"topic": "service", **fields}))
 
 
 @pytest.mark.anyio

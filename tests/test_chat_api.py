@@ -192,6 +192,59 @@ async def test_collects_and_corrects_fields_across_messages(
     assert ticket.description == "не заряжается после поездки\nиндикатор мигает"
 
 
+async def test_empty_qwen_fields_preserve_saved_contact(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider
+) -> None:
+    csrf = await bootstrap(client)
+    ai.responses.extend([
+        {"topic": "service", "customer_name": field("Андрей"), "phone": field("9000000001")},
+        {
+            "topic": "service",
+            "customer_name": {"quote": "", "value": ""},
+            "phone": {"quote": None, "value": " ", "correction": False},
+            "device": field("айфон 13"),
+            "description": {"quote": "Вчера уронил айфон 13, теперь экран полосит"},
+            "category": field("repair", "уронил айфон 13"),
+            "priority": field("high", "Нужно починить до завтра"),
+        },
+    ])
+    assert (await send(client, csrf, "Андрей, контакт 9000000001")).status_code == 200
+    result = await send(client, csrf, "Вчера уронил айфон 13, теперь экран полосит. Нужно починить до завтра")
+
+    assert result.status_code == 200 and result.json()["state"] == "completed"
+    ticket = load_ticket(application, result.json()["ticket_id"])
+    assert ticket.customer_name == "Андрей" and ticket.phone == "+79000000001"
+    assert ticket.device == "айфон 13" and ticket.priority == "high" and ticket.category == "repair"
+    assert ticket.description == "Вчера уронил айфон 13, теперь экран полосит"
+
+
+@pytest.mark.parametrize("placeholder", [None, {"quote": None}, {"quote": ""}])
+async def test_missing_description_prompts_for_reported_symptoms(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider, placeholder: dict | None
+) -> None:
+    csrf = await bootstrap(client)
+    extraction = full_extraction()
+    del extraction["description"]
+    if placeholder is not None:
+        extraction["description"] = placeholder
+    ai.responses.extend([
+        extraction,
+        {"topic": "service", "description": {"quote": "После падения на экране появились полосы"}},
+    ])
+    response = await send(client, csrf, FULL_MESSAGE)
+
+    assert response.status_code == 200 and response.json()["ticket_id"] is None
+    assert response.json()["message"] == "Что произошло с устройством и как проявляется неисправность?"
+    with application.state.session_factory() as session:
+        assert "description" not in session.scalar(select(Conversation)).draft_data
+
+    completed = await send(client, csrf, "После падения на экране появились полосы")
+    assert completed.status_code == 200
+    assert load_ticket(application, completed.json()["ticket_id"]).description == (
+        "После падения на экране появились полосы"
+    )
+
+
 async def test_invalid_phone_correction_keeps_old_value_but_blocks_completion(
     client: AsyncClient, application: FastAPI, ai: FakeProvider
 ) -> None:
@@ -243,6 +296,43 @@ async def test_unconfirmed_valid_phone_correction_blocks_ticket_until_verified(
     confirmed = await send(client, csrf, "9000000003")
     assert confirmed.status_code == 200 and confirmed.json()["state"] == "completed"
     assert load_ticket(application, confirmed.json()["ticket_id"]).phone == "+79000000003"
+
+
+@pytest.mark.parametrize("phone", [
+    {"quote": "", "value": "", "correction": True},
+    {"quote": None, "value": "+79000000002", "correction": True},
+    {"quote": "новый телефон", "value": None, "correction": True},
+])
+async def test_blank_phone_correction_stays_pending_until_verified(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider, phone: dict
+) -> None:
+    csrf = await bootstrap(client)
+    # Pass a parsed model as the Ollama adapter does so the chat's revalidation is exercised.
+    correction = Extraction.model_validate_json(json.dumps({**full_extraction(), "phone": phone}))
+    ai.responses.extend([
+        {"topic": "service", "phone": field("9000000001")},
+        correction,
+        {"topic": "service", "phone": {"quote": None, "value": ""}},
+        {"topic": "service", "phone": field("9000000003")},
+    ])
+    assert (await send(client, csrf, "Контакт 9000000001")).status_code == 200
+    response = await send(
+        client, csrf, "Андрей, у меня новый телефон. Ноутбук Орбита треснул после падения."
+    )
+
+    assert response.status_code == 200 and response.json()["ticket_id"] is None
+    assert "Укажите контактный телефон" in response.json()["message"]
+    with application.state.session_factory() as session:
+        assert session.scalar(select(Conversation)).draft_data["phone"] == "+79000000001"
+        assert session.scalar(select(ClientChatSession)).phone_needs_correction
+        assert session.scalar(select(func.count(Ticket.id))) == 0
+
+    still_pending = await send(client, csrf, "Сейчас уточню")
+    assert still_pending.status_code == 200 and still_pending.json()["ticket_id"] is None
+    assert "Укажите контактный телефон" in still_pending.json()["message"]
+    verified = await send(client, csrf, "9000000003")
+    assert verified.status_code == 200 and verified.json()["state"] == "completed"
+    assert load_ticket(application, verified.json()["ticket_id"]).phone == "+79000000003"
 
 
 async def test_ignores_unquoted_fields_and_limits_questions(client: AsyncClient, ai: FakeProvider) -> None:
