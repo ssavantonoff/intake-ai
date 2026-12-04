@@ -48,14 +48,16 @@ def create_database(database_url: str) -> tuple[Engine, sessionmaker[Session]]:
             url,
             connect_args={"check_same_thread": False},
             poolclass=StaticPool,
+            hide_parameters=True,
         )
     else:
         database_path = Path(url.database)
         if not database_path.is_absolute():
             url = url.set(database=str(PROJECT_ROOT / database_path))
-        engine = create_engine(url)
+        engine = create_engine(url, hide_parameters=True)
 
     event.listen(engine, "connect", enable_foreign_keys)
+    event.listen(engine, "connect", register_sqlite_functions)
     return engine, sessionmaker(bind=engine)
 
 
@@ -65,6 +67,10 @@ def enable_foreign_keys(connection: Connection, _record: object) -> None:
         cursor.execute("PRAGMA foreign_keys = ON")
     finally:
         cursor.close()
+
+
+def register_sqlite_functions(connection: Connection, _record: object) -> None:
+    connection.create_function("unicode_casefold", 1, str.casefold, deterministic=True)
 
 
 def get_session(request: Request) -> Iterator[Session]:

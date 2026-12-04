@@ -4,5 +4,18 @@
 
 {% block content %}
     <h1>Вход</h1>
-    <p>Вход для сотрудников пока недоступен.</p>
+    <form id="login-form" method="post"
+          data-endpoint="{{ url_for('login_api') }}"
+          data-redirect="{{ url_for('dashboard') }}"
+          data-csrf-token="{{ csrf_token }}">
+        <p><label for="username">Имя пользователя</label><br>
+            <input id="username" name="username" autocomplete="username" maxlength="100" required>
+        </p>
+        <p><label for="password">Пароль</label><br>
+            <input id="password" name="password" type="password" autocomplete="current-password"
+                   maxlength="128" required>
+        </p>
+        <button type="submit">Войти</button>
+        <p role="alert" data-error></p>
+    </form>
 {% endblock %}

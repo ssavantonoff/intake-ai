@@ -16,3 +16,4 @@ class Settings(BaseSettings):
     app_env: str = "local"
     app_debug: bool = False
     database_url: str = "sqlite:///data/intake.db"
+    session_cookie_secure: bool = False

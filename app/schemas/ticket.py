@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Annotated
 
-from pydantic import UUID4, BaseModel, ConfigDict, StringConstraints
+from pydantic import UUID4, BaseModel, ConfigDict, Field, StringConstraints
 
 from app.models.enums import TicketCategory, TicketPriority, TicketStatus
 
@@ -41,3 +41,19 @@ class TicketRead(TicketCreate):
 
 class TicketStatusUpdate(BaseModel):
     status: TicketStatus
+
+
+class TicketListQuery(BaseModel):
+    status: TicketStatus | None = None
+    category: TicketCategory | None = None
+    priority: TicketPriority | None = None
+    search: str | None = None
+    limit: int = Field(default=20, ge=1, le=100)
+    offset: int = Field(default=0, ge=0, le=2**63 - 1)
+
+
+class TicketPage(BaseModel):
+    items: list[TicketRead]
+    total: int
+    limit: int
+    offset: int
