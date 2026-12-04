@@ -47,6 +47,10 @@ class AITimeout(Exception):
     pass
 
 
+class AIRequestRejected(Exception):
+    pass
+
+
 class AIInvalidResponse(Exception):
     pass
 

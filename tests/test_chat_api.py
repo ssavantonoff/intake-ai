@@ -1,14 +1,16 @@
 import asyncio
+import json
 from collections import deque
 from hashlib import sha256
 
 import pytest
 from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, MockTransport, Response
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.ai.provider import AIInvalidResponse, AITimeout, AIUnavailable, Extraction
+from app.ai.ollama import OllamaProvider
+from app.ai.provider import AIInvalidResponse, AIRequestRejected, AITimeout, AIUnavailable, Extraction
 from app.config import Settings
 from app.database import Base
 from app.main import create_app
@@ -253,6 +255,28 @@ async def test_ignores_unquoted_fields_and_limits_questions(client: AsyncClient,
     assert "устройство" in response.json()["message"]
 
 
+async def test_json_fallback_still_requires_evidence_to_create_ticket(
+    client: AsyncClient, application: FastAPI
+) -> None:
+    def respond(request):
+        if json.loads(request.content)["format"] != "json":
+            return Response(400, json={"error": "failed to parse grammar"})
+        invented = {**full_extraction(), "device": field("iPhone 14", "айфон 13")}
+        return Response(200, json={"message": {"content": json.dumps(invented)}})
+
+    settings = application.state.settings
+    async with AsyncClient(base_url=str(settings.ollama_url), transport=MockTransport(respond)) as ollama:
+        application.state.ai_provider = OllamaProvider(settings, ollama)
+        csrf = await bootstrap(client)
+        response = await send(client, csrf, "Андрей, +7 (900) 000-00-01. айфон 13 треснул после падения.")
+
+    assert response.status_code == 200 and response.json()["ticket_id"] is None
+    assert "Какое устройство" in response.json()["message"]
+    with application.state.session_factory() as session:
+        assert "device" not in session.scalar(select(Conversation)).draft_data
+        assert session.scalar(select(func.count(Ticket.id))) == 0
+
+
 async def test_off_topic_and_instruction_override_do_not_create_ticket(
     client: AsyncClient, application: FastAPI, ai: FakeProvider
 ) -> None:
@@ -271,6 +295,7 @@ async def test_off_topic_and_instruction_override_do_not_create_ticket(
 
 @pytest.mark.parametrize(("result", "code"), [
     (AIUnavailable(), 503), (AITimeout(), 504), (AIInvalidResponse(), 502),
+    (AIRequestRejected(), 502),
     ({"topic": "service", "category": field("invented", "описание")}, 502),
 ])
 async def test_model_errors_keep_previous_history_and_never_create_ticket(
@@ -284,6 +309,8 @@ async def test_model_errors_keep_previous_history_and_never_create_ticket(
     response = await send(client, csrf, FULL_MESSAGE)
 
     assert response.status_code == code and "detail" in response.json()
+    if isinstance(result, AIRequestRejected):
+        assert "Ollama отклонила запрос" in response.json()["detail"]
     assert (await client.get(HISTORY)).json() == before
     with application.state.session_factory() as session:
         assert session.scalar(select(Conversation)).draft_data == {"device": "Ноутбук"}

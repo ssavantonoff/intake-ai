@@ -5,9 +5,9 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from app.ai.ollama import OllamaProvider
+from app.ai.ollama import OLLAMA_GENERATION_SCHEMA, OllamaProvider
 from app.ai.prompt import MESSAGE_OVERHEAD, OUTPUT_RESERVE, SYSTEM_PROMPT, build_messages
-from app.ai.provider import AIInvalidResponse, AITimeout, AIUnavailable, ChatTurn, Extraction
+from app.ai.provider import AIInvalidResponse, AIRequestRejected, AITimeout, AIUnavailable, ChatTurn, Extraction
 from app.config import Settings
 from app.models.enums import MessageRole
 from app.schemas.ticket import TicketDraft
@@ -30,10 +30,12 @@ async def test_ollama_sends_local_structured_chat_request(test_settings: Setting
         assert body["model"] == "qwen3.5:9b-q4_K_M"
         assert body["think"] is False and body["stream"] is False
         assert body["options"] == {"temperature": 0, "num_ctx": 4096, "num_predict": OUTPUT_RESERVE}
-        assert body["format"] == Extraction.model_json_schema()
+        assert body["format"] == OLLAMA_GENERATION_SCHEMA
         assert "tools" not in body
         assert body["messages"][0] == {"role": "system", "content": SYSTEM_PROMPT}
         assert "Copy customer_name and device verbatim into value" in SYSTEM_PROMPT
+        assert '{"value":"text","quote":"exact client text","correction":false}' in SYSTEM_PROMPT
+        assert '{"quote":"exact symptoms and circumstances","correction":false}' in SYSTEM_PROMPT
         assert "По срокам не горит" in SYSTEM_PROMPT and "Нужно починить до завтра" in SYSTEM_PROMPT
         assert "Андрей" in body["messages"][1]["content"]
         assert body["messages"][-2:] == [
@@ -49,6 +51,94 @@ async def test_ollama_sends_local_structured_chat_request(test_settings: Setting
         )
     assert result.device is not None and result.device.value == "Планшет Север"
     assert result.priority is not None and result.priority.value == "low"
+
+
+def test_generation_schema_has_plain_types_and_covers_extraction_fields() -> None:
+    schema = OLLAMA_GENERATION_SCHEMA
+    serialized = json.dumps(schema)
+    for unsupported in ("$defs", "$ref", "anyOf", "minLength", "maxLength", "default"):
+        assert f'"{unsupported}"' not in serialized
+    assert set(schema["properties"]) == set(Extraction.model_fields)
+    assert schema["required"] == ["topic"]
+    assert set(schema["properties"]["description"]["properties"]) == {"quote", "correction"}
+    for field in ("customer_name", "phone", "device", "category", "priority"):
+        assert set(schema["properties"][field]["properties"]) == {"quote", "correction", "value"}
+        assert schema["properties"][field]["required"] == ["quote", "value"]
+
+
+def grammar_error() -> httpx.Response:
+    return httpx.Response(400, json={"error": json.dumps({
+        "error": {"message": "Failed to initialize samplers: failed to parse grammar"}
+    })})
+
+
+@pytest.mark.anyio
+async def test_ollama_retries_only_rejected_format_with_plain_json(test_settings: Settings) -> None:
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return grammar_error()
+        return httpx.Response(200, json={"message": {"content": json.dumps({
+            "topic": "service", "device": {"value": "айфон 13", "quote": "айфон 13"},
+        })}})
+
+    async with httpx.AsyncClient(
+        base_url=str(test_settings.ollama_url), transport=httpx.MockTransport(respond)
+    ) as client:
+        result = await OllamaProvider(test_settings, client).extract(
+            "Вчера уронил айфон 13", history=[], draft=TicketDraft()
+        )
+
+    assert len(requests) == 2
+    assert requests[0]["format"] == OLLAMA_GENERATION_SCHEMA
+    assert requests[1] == {**requests[0], "format": "json"}
+    assert result.device is not None and result.device.value == "айфон 13"
+
+
+@pytest.mark.parametrize("content", [
+    "not JSON",
+    json.dumps({"topic": "service", "unexpected": "value"}),
+    json.dumps({"topic": "service", "category": {"value": "unexpected", "quote": "ремонт"}}),
+    json.dumps({"topic": "service", "description": {"quote": "x" * 4001}}),
+])
+@pytest.mark.anyio
+async def test_ollama_validates_fallback_response(content: str, test_settings: Settings) -> None:
+    def respond(request):
+        if json.loads(request.content)["format"] != "json":
+            return grammar_error()
+        return httpx.Response(200, json={"message": {"content": content}})
+
+    async with httpx.AsyncClient(
+        base_url=str(test_settings.ollama_url), transport=httpx.MockTransport(respond)
+    ) as client:
+        with pytest.raises(AIInvalidResponse):
+            await OllamaProvider(test_settings, client).extract("тест", history=[], draft=TicketDraft())
+
+
+@pytest.mark.parametrize(("rejects_schema", "expected_formats"), [
+    (False, [OLLAMA_GENERATION_SCHEMA]), (True, [OLLAMA_GENERATION_SCHEMA, "json"]),
+])
+@pytest.mark.anyio
+async def test_request_rejection_remains_distinct_from_unavailability(
+    rejects_schema: bool, expected_formats: list, test_settings: Settings
+) -> None:
+    formats = []
+
+    def respond(request):
+        formats.append(json.loads(request.content)["format"])
+        if rejects_schema:
+            return grammar_error()
+        return httpx.Response(400, json={"error": "invalid context options"})
+
+    async with httpx.AsyncClient(
+        base_url=str(test_settings.ollama_url), transport=httpx.MockTransport(respond)
+    ) as client:
+        with pytest.raises(AIRequestRejected):
+            await OllamaProvider(test_settings, client).extract("тест", history=[], draft=TicketDraft())
+
+    assert formats == expected_formats
 
 
 @pytest.mark.parametrize("response", [

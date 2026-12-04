@@ -5,7 +5,7 @@ from typing import Annotated
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.ai.provider import AIInvalidResponse, AITimeout, AIUnavailable
+from app.ai.provider import AIInvalidResponse, AIRequestRejected, AITimeout, AIUnavailable
 from app.schemas.chat import ChatHistory, ChatMessageRequest, ChatReply
 from app.services.chat import ChatConflict, ChatForbidden, ChatService
 
@@ -41,6 +41,8 @@ def _http_errors() -> Iterator[None]:
         raise HTTPException(504, "Модель не ответила вовремя. Попробуйте ещё раз.") from None
     except AIUnavailable:
         raise HTTPException(503, "Модель сейчас недоступна. Попробуйте позже.") from None
+    except AIRequestRejected:
+        raise HTTPException(502, "Ollama отклонила запрос. Проверьте конфигурацию модели.") from None
     except AIInvalidResponse:
         raise HTTPException(502, "Модель вернула некорректный ответ. Попробуйте ещё раз.") from None
     except SQLAlchemyError:
