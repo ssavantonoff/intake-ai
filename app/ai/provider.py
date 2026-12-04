@@ -9,6 +9,7 @@ from pydantic import (
     PrivateAttr,
     StringConstraints,
     TypeAdapter,
+    ValidationError,
     model_validator,
 )
 
@@ -17,6 +18,7 @@ from app.schemas.ticket import CustomerName, Device, Phone, TicketDraft
 
 Quote = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
 PHONE_CORRECTION_FIELDS = {"quote": TypeAdapter(Quote), "value": TypeAdapter(Phone)}
+CORRECTION_FLAG = TypeAdapter(bool)
 
 
 def _blank(value: object) -> bool:
@@ -45,10 +47,49 @@ class Extraction(BaseModel):
     category: ExtractedField[TicketCategory] | None = None
     priority: ExtractedField[TicketPriority] | None = None
     _phone_correction_pending: bool = PrivateAttr(default=False)
+    _device_evidence: Evidence | None = PrivateAttr(default=None)
 
     @property
     def phone_correction_pending(self) -> bool:
         return self._phone_correction_pending
+
+    @property
+    def device_evidence(self) -> Evidence | None:
+        return self._device_evidence
+
+    @classmethod
+    def from_model_output(cls, data: object) -> Self:
+        try:
+            return cls.model_validate(data)
+        except ValidationError as error:
+            if not isinstance(data, dict):
+                raise
+            optional_fields = cls.model_fields.keys() - {"topic"}
+            invalid = set()
+            for issue in error.errors(include_input=False, include_url=False):
+                location = issue["loc"]
+                if not location or location[0] not in optional_fields:
+                    raise
+                invalid.add(location[0])
+
+        extraction = cls.model_validate({key: value for key, value in data.items() if key not in invalid})
+        phone = data.get("phone")
+        if "phone" in invalid and isinstance(phone, dict) and _is_correction(phone):
+            extraction._phone_correction_pending = True
+
+        device = data.get("device")
+        if (
+            "device" in invalid and isinstance(device, dict)
+            and device.keys() <= {"value", "quote", "correction"} and _blank(device.get("value"))
+        ):
+            try:
+                extraction._device_evidence = Evidence.model_validate({
+                    key: value for key, value in device.items() if key != "value"
+                })
+            except ValidationError:
+                # The invalid device stays absent if even its evidence is invalid.
+                pass
+        return extraction
 
     @model_validator(mode="wrap")
     @classmethod
@@ -69,8 +110,12 @@ class Extraction(BaseModel):
             if correction is False and blank_keys == text_keys:
                 del normalized[field]
             elif field == "phone" and correction is True and blank_keys:
-                for key in text_keys - blank_keys:
-                    PHONE_CORRECTION_FIELDS[key].validate_python(entry[key])
+                try:
+                    for key in text_keys - blank_keys:
+                        PHONE_CORRECTION_FIELDS[key].validate_python(entry[key])
+                except ValidationError:
+                    # Let the normal validator report this error under the phone field.
+                    continue
                 # Preserve the correction intent without treating either part as evidence.
                 del normalized[field]
                 phone_correction_pending = True
@@ -78,6 +123,13 @@ class Extraction(BaseModel):
         extraction = handler(normalized)
         extraction._phone_correction_pending = phone_correction_pending
         return extraction
+
+
+def _is_correction(entry: dict) -> bool:
+    try:
+        return CORRECTION_FLAG.validate_python(entry.get("correction", False))
+    except ValidationError:
+        return False
 
 
 @dataclass(frozen=True)

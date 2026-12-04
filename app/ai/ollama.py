@@ -1,4 +1,5 @@
 import asyncio
+import json
 from collections.abc import Sequence
 
 import httpx
@@ -65,6 +66,10 @@ def _generation_format_rejected(response: httpx.Response) -> bool:
     ))
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
 class OllamaProvider:
     def __init__(self, settings: Settings, client: httpx.AsyncClient) -> None:
         self.settings = settings
@@ -94,6 +99,7 @@ class OllamaProvider:
             body = response.json()
             if body.get("done_reason") == "length":
                 raise AIInvalidResponse
-            return Extraction.model_validate_json(body["message"]["content"])
+            decoded = json.loads(body["message"]["content"], parse_constant=_reject_json_constant)
+            return Extraction.from_model_output(decoded)
         except (AttributeError, KeyError, TypeError, ValueError):
             raise AIInvalidResponse from None

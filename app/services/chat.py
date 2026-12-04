@@ -15,8 +15,9 @@ from app.repositories.tickets import TicketRepository
 from app.schemas.chat import ChatHistory, ChatMessageRead, ChatReply, MessageCreate
 from app.schemas.ticket import TicketCreate, TicketDraft
 from app.security import generate_token, hash_session_token
-from app.services.device_names import quoted_device
-from app.services.phone import normalize_phone, phone_is_quoted
+from app.services.device_names import device_from_quote, quoted_device
+from app.services.phone import mentions_phone_correction, normalize_phone, phone_is_quoted
+from app.services.urgency import read_priority
 
 QUESTIONS = {
     "device": "Какое устройство требует обслуживания?",
@@ -110,7 +111,7 @@ class ChatService:
         else:
             result = await self.provider.extract(message, history=snapshot.history, draft=snapshot.draft)
             try:
-                extraction = Extraction.model_validate(result)
+                extraction = Extraction.from_model_output(result)
             except ValidationError:
                 raise AIInvalidResponse from None
 
@@ -210,13 +211,22 @@ def merge_extraction(
         wording = quoted_device(device.value, device.quote)
         if wording is not None:
             changes["device"] = wording
+    evidence = extraction.device_evidence
+    if evidence and (draft.device is None or evidence.correction):
+        wording = device_from_quote(evidence.quote, message)
+        if wording is not None:
+            changes["device"] = wording
 
-    needs_phone = snapshot.phone_needs_correction or extraction.phone_correction_pending
     phone = extraction.phone
+    correction_requested = extraction.phone_correction_pending or mentions_phone_correction(message) or bool(
+        phone and phone.correction
+    )
+    needs_phone = snapshot.phone_needs_correction or correction_requested
     if phone and (draft.phone is None or needs_phone or phone.correction):
         canonical = normalize_phone(phone.value)
         quote_present = phone.quote in message
-        if canonical and quote_present and phone_is_quoted(canonical, phone.quote):
+        repeats_old = correction_requested and canonical == draft.phone and normalize_phone(message) != canonical
+        if canonical and quote_present and phone_is_quoted(canonical, phone.quote) and not repeats_old:
             changes["phone"] = canonical
             needs_phone = False
         elif phone.correction or quote_present:
@@ -237,10 +247,14 @@ def merge_extraction(
     ) and (draft.category is None or (category.correction and category.quote in message)):
         changes["category"] = category.value
 
-    priority = extraction.priority
-    if priority and priority.quote in message and (
-        draft.priority in (None, TicketPriority.UNSPECIFIED) or priority.correction
-    ):
-        changes["priority"] = priority.value
+    stated_priority = read_priority(message)
+    if stated_priority.value is not None:
+        changes["priority"] = stated_priority.value
+    elif not stated_priority.ambiguous:
+        priority = extraction.priority
+        if priority and priority.quote in message and (
+            draft.priority in (None, TicketPriority.UNSPECIFIED) or priority.correction
+        ):
+            changes["priority"] = priority.value
 
     return changes, needs_phone

@@ -192,8 +192,9 @@ async def test_collects_and_corrects_fields_across_messages(
     assert ticket.description == "не заряжается после поездки\nиндикатор мигает"
 
 
+@pytest.mark.parametrize("correction", [False, None])
 async def test_empty_qwen_fields_preserve_saved_contact(
-    client: AsyncClient, application: FastAPI, ai: FakeProvider
+    client: AsyncClient, application: FastAPI, ai: FakeProvider, correction: bool | None,
 ) -> None:
     csrf = await bootstrap(client)
     ai.responses.extend([
@@ -201,7 +202,7 @@ async def test_empty_qwen_fields_preserve_saved_contact(
         {
             "topic": "service",
             "customer_name": {"quote": "", "value": ""},
-            "phone": {"quote": None, "value": " ", "correction": False},
+            "phone": {"quote": None, "value": " ", "correction": correction},
             "device": field("айфон 13"),
             "description": {"quote": "Вчера уронил айфон 13, теперь экран полосит"},
             "category": field("repair", "уронил айфон 13"),
@@ -216,6 +217,118 @@ async def test_empty_qwen_fields_preserve_saved_contact(
     assert ticket.customer_name == "Андрей" and ticket.phone == "+79000000001"
     assert ticket.device == "айфон 13" and ticket.priority == "high" and ticket.category == "repair"
     assert ticket.description == "Вчера уронил айфон 13, теперь экран полосит"
+
+
+async def test_live_qwen_shape_recovers_tv_and_saves_other_fields(
+    client: AsyncClient, application: FastAPI
+) -> None:
+    content = (
+        '{"topic":"service","device":{"quote":"телевизор","value":"","correction":false},'
+        '"description":{"quote":"У меня сломался телевизор","correction":false}}'
+    )
+
+    def respond(_request):
+        return Response(200, json={"message": {"content": content}, "done_reason": "stop"})
+
+    settings = application.state.settings
+    async with AsyncClient(base_url=str(settings.ollama_url), transport=MockTransport(respond)) as ollama:
+        application.state.ai_provider = OllamaProvider(settings, ollama)
+        csrf = await bootstrap(client)
+        response = await send(client, csrf, "У меня сломался телевизор")
+
+    assert response.status_code == 200 and response.json()["state"] == "collecting"
+    assert "Какое устройство" not in response.json()["message"]
+    with application.state.session_factory() as session:
+        assert session.scalar(select(Conversation)).draft_data == {
+            "device": "телевизор", "description": "У меня сломался телевизор",
+        }
+
+
+@pytest.mark.parametrize(("wording", "quote", "expected"), [
+    ("Ноутбук ASUS VivoBook 15 треснул", "Ноутбук ASUS VivoBook 15", "Ноутбук ASUS VivoBook 15"),
+    ("Разбил айфон 13 Pro", "айфон 13 Pro", "айфон 13 Pro"),
+    ("Я уронил телефон", "телефон", "телефон"),
+    ("На телевизоре Samsung UE55 полосы", "телевизоре Samsung UE55", "телевизоре Samsung UE55"),
+    ("Телевизор или монитор сломался", "Телевизор", None),
+    ("Телевизор и монитор сломались", "Телевизор", None),
+    ("Это не телевизор, а монитор", "телевизор", None),
+    ("Сломался Samsung", "Samsung", None),
+    ("Мой телефон 9000000001", "телефон", None),
+    ("Мой телефон 9000000001", "телефон 9000000001", None),
+    ("У телевизора нет изображения", "монитор", None),
+])
+async def test_recovers_only_a_literal_unambiguous_device(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider,
+    wording: str, quote: str, expected: str | None,
+) -> None:
+    csrf = await bootstrap(client)
+    ai.responses.append({
+        "topic": "service", "device": {"quote": quote, "value": ""}, "description": {"quote": wording},
+    })
+
+    response = await send(client, csrf, wording)
+
+    assert response.status_code == 200 and response.json()["state"] == "collecting"
+    assert ("Какое устройство" in response.json()["message"]) is (expected is None)
+    with application.state.session_factory() as session:
+        draft = session.scalar(select(Conversation)).draft_data
+        assert draft.get("device") == expected and draft["description"] == wording
+
+
+async def test_urgency_is_saved_when_model_returns_unspecified_or_malformed_priority(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider
+) -> None:
+    csrf = await bootstrap(client)
+    ai.responses.extend([
+        {**full_extraction(), "category": field("wrong_value", "треснул"),
+         "priority": field("unspecified", "по срокам не горит")},
+        {"topic": "service", "category": field("repair", "Ремонт"), "priority": {"quote": None, "value": 0}},
+    ])
+
+    first = await send(client, csrf, FULL_MESSAGE + " И по срокам не горит.")
+    assert first.status_code == 200 and first.json()["state"] == "collecting"
+    with application.state.session_factory() as session:
+        draft = session.scalar(select(Conversation)).draft_data
+        assert draft["device"] == "Ноутбук Орбита" and draft["priority"] == "low"
+        assert "category" not in draft
+
+    completed = await send(client, csrf, "Ремонт")
+    assert completed.status_code == 200 and completed.json()["state"] == "completed"
+    assert load_ticket(application, completed.json()["ticket_id"]).priority == "low"
+
+
+@pytest.mark.parametrize(("wording", "expected"), [
+    ("По срокам не горит.", "low"),
+    ("Нужно починить до завтра.", "high"),
+    ("Не срочно, но нужно починить до завтра.", "unspecified"),
+])
+async def test_server_sets_priority_for_single_message_ticket(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider, wording: str, expected: str,
+) -> None:
+    csrf = await bootstrap(client)
+    ai.responses.append(full_extraction())
+    response = await send(client, csrf, f"{FULL_MESSAGE} {wording}")
+    assert response.status_code == 200 and response.json()["state"] == "completed"
+    assert load_ticket(application, response.json()["ticket_id"]).priority == expected
+
+
+async def test_urgent_correction_updates_draft_and_conflict_cannot_override_it(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider
+) -> None:
+    csrf = await bootstrap(client)
+    ai.responses.extend([
+        {"topic": "service", "device": field("Ноутбук Орбита")},
+        {"topic": "service"},
+        {"topic": "service", "priority": field("low", "Не срочно", correction=True)},
+        full_extraction(),
+    ])
+    assert (await send(client, csrf, "Ноутбук Орбита, можно на следующей неделе.")).status_code == 200
+    assert (await send(client, csrf, "Передумал, нужно починить до завтра.")).status_code == 200
+    assert (await send(client, csrf, "Не срочно, но надо сделать до завтра.")).status_code == 200
+
+    completed = await send(client, csrf, FULL_MESSAGE)
+    assert completed.status_code == 200 and completed.json()["state"] == "completed"
+    assert load_ticket(application, completed.json()["ticket_id"]).priority == "high"
 
 
 @pytest.mark.parametrize("placeholder", [None, {"quote": None}, {"quote": ""}])
@@ -335,6 +448,37 @@ async def test_blank_phone_correction_stays_pending_until_verified(
     assert load_ticket(application, verified.json()["ticket_id"]).phone == "+79000000003"
 
 
+@pytest.mark.parametrize("phone", [
+    None,
+    {"quote": "новый номер телефона", "value": [], "correction": True},
+    field("9000000001", "старый 9000000001", correction=True),
+])
+async def test_missing_or_unproven_phone_change_keeps_ticket_open_and_saves_other_fields(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider, phone,
+) -> None:
+    csrf = await bootstrap(client)
+    ai.responses.extend([
+        {"topic": "service", "phone": field("9000000001")},
+        {**full_extraction(), "phone": phone},
+        {"topic": "service", "phone": field("9000000003")},
+    ])
+    assert (await send(client, csrf, "Контакт 9000000001")).status_code == 200
+    result = await send(
+        client, csrf, "Андрей, новый номер телефона, старый 9000000001. Ноутбук Орбита треснул после падения."
+    )
+
+    assert result.status_code == 200 and result.json()["ticket_id"] is None
+    assert "Укажите контактный телефон" in result.json()["message"]
+    with application.state.session_factory() as session:
+        draft = session.scalar(select(Conversation)).draft_data
+        assert draft["device"] == "Ноутбук Орбита" and draft["phone"] == "+79000000001"
+        assert session.scalar(select(ClientChatSession)).phone_needs_correction
+
+    verified = await send(client, csrf, "9000000003")
+    assert verified.status_code == 200 and verified.json()["state"] == "completed"
+    assert load_ticket(application, verified.json()["ticket_id"]).phone == "+79000000003"
+
+
 async def test_ignores_unquoted_fields_and_limits_questions(client: AsyncClient, ai: FakeProvider) -> None:
     csrf = await bootstrap(client)
     ai.responses.append(full_extraction())
@@ -386,7 +530,7 @@ async def test_off_topic_and_instruction_override_do_not_create_ticket(
 @pytest.mark.parametrize(("result", "code"), [
     (AIUnavailable(), 503), (AITimeout(), 504), (AIInvalidResponse(), 502),
     (AIRequestRejected(), 502),
-    ({"topic": "service", "category": field("invented", "описание")}, 502),
+    ({"topic": "invented", "description": {"quote": "описание"}}, 502),
 ])
 async def test_model_errors_keep_previous_history_and_never_create_ticket(
     client: AsyncClient, application: FastAPI, ai: FakeProvider, result, code: int

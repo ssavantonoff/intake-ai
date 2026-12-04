@@ -137,6 +137,22 @@ def test_extraction_rejects_malformed_fields_with_empty_parts(fields: dict) -> N
         Extraction.model_validate_json(json.dumps({"topic": "service", **fields}))
 
 
+@pytest.mark.parametrize("invalid_fields", [
+    {"category": {"quote": "сломан", "value": "unexpected"}},
+    {"description": {"quote": "x" * 4001}},
+    {"customer_name": {"quote": None, "value": "Андрей"}, "priority": ["high"]},
+    {"phone": {"quote": None, "value": "x" * 33, "correction": True}},
+])
+def test_model_output_keeps_valid_fields_when_other_fields_fail(invalid_fields: dict) -> None:
+    output = Extraction.from_model_output({
+        "topic": "service", "device": {"quote": "телевизор", "value": "телевизор"}, **invalid_fields,
+    })
+
+    assert output.model_fields_set == {"topic", "device"}
+    assert output.device is not None and output.device.value == "телевизор"
+    assert output.phone_correction_pending is ("phone" in invalid_fields)
+
+
 @pytest.mark.anyio
 async def test_ollama_retries_only_rejected_format_with_plain_json(test_settings: Settings) -> None:
     requests = []
@@ -165,8 +181,8 @@ async def test_ollama_retries_only_rejected_format_with_plain_json(test_settings
 @pytest.mark.parametrize("content", [
     "not JSON",
     json.dumps({"topic": "service", "unexpected": "value"}),
-    json.dumps({"topic": "service", "category": {"value": "unexpected", "quote": "ремонт"}}),
-    json.dumps({"topic": "service", "description": {"quote": "x" * 4001}}),
+    json.dumps({"topic": "unknown", "description": {"quote": "экран сломан"}}),
+    '{"topic":"service","phone":{"quote":"телефон","value":NaN},"description":{"quote":"экран сломан"}}',
 ])
 @pytest.mark.anyio
 async def test_ollama_validates_fallback_response(content: str, test_settings: Settings) -> None:
