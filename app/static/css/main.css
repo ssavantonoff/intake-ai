@@ -1,0 +1,18 @@
+body {
+    margin: 0;
+    font: 1rem / 1.5 system-ui, sans-serif;
+    overflow-wrap: anywhere;
+}
+
+header,
+main {
+    max-width: 46rem;
+    margin-inline: auto;
+    padding: 1rem;
+}
+
+nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1rem;
+}
