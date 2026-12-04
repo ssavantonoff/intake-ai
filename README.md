@@ -16,6 +16,8 @@ cp .env.example .env
 python -m uvicorn app.main:app --reload
 ```
 
+В `requirements.txt` зафиксированы версии всех прямых и транзитивных зависимостей для Python 3.12 на macOS. FastAPI `0.165.1` используется с `opentelemetry-api==1.45.2`, чтобы избежать ошибки `TypeError` в `get_logger()` с версией `1.46.0`. Если виртуальное окружение уже создано, повторите `python -m pip install -r requirements.txt` для обновления набора пакетов.
+
 Откройте `http://127.0.0.1:8000/`. Запрос к `http://127.0.0.1:8000/api/health` выполняет `SELECT 1` и при успешном соединении возвращает `{"status":"ok","database":"ok"}`. При ошибке подключения приложение отвечает HTTP 503.
 
 ## Конфигурация
@@ -36,6 +38,7 @@ python -m uvicorn app.main:app --reload
 Из корня репозитория в активированном окружении выполните:
 
 ```bash
+python -m pip check
 python -m pytest -q
 ```
 
