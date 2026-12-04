@@ -4,5 +4,19 @@
 
 {% block content %}
     <h1>Клиентский чат</h1>
-    <p>Приём заявок пока недоступен.</p>
+    <p>Расскажите, с каким устройством нужна помощь и что с ним произошло.</p>
+    <section id="intake-chat"
+             data-history="{{ url_for('chat_history') }}"
+             data-message="{{ url_for('chat_message') }}"
+             data-reset="{{ url_for('chat_reset') }}">
+        <ul class="chat-history" data-history-list aria-label="Переписка" aria-live="polite"></ul>
+        <p data-chat-status role="status"></p>
+        <p data-chat-error role="alert"></p>
+        <form data-chat-form method="post">
+            <label for="chat-message">Сообщение</label>
+            <textarea id="chat-message" name="message" rows="3" maxlength="4000" required disabled></textarea>
+            <button type="submit" disabled>Отправить</button>
+            <button type="button" data-chat-reset disabled>Новый диалог</button>
+        </form>
+    </section>
 {% endblock %}

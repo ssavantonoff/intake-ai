@@ -59,3 +59,12 @@ class ConversationRepository:
             .order_by(Message.created_at, Message.id)
         )
         return list(self.session.scalars(query))
+
+    def recent_messages(self, conversation_id: str, limit: int) -> list[Message]:
+        query = (
+            select(Message)
+            .where(Message.conversation_id == conversation_id)
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .limit(limit)
+        )
+        return list(reversed(list(self.session.scalars(query))))

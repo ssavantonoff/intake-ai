@@ -28,7 +28,7 @@ def test_init_command_creates_tables_and_preserves_data(test_settings: Settings)
     try:
         schema = inspect(engine)
         assert set(schema.get_table_names()) == {
-            "conversations", "messages", "tickets", "users", "staff_sessions"
+            "conversations", "messages", "tickets", "users", "staff_sessions", "client_chat_sessions"
         }
         assert {index["name"] for index in schema.get_indexes("tickets")} == {
             "ix_tickets_status_created_id", "ix_tickets_created_id"
@@ -68,7 +68,7 @@ def test_init_adds_sessions_to_existing_database_without_losing_tickets(
         for _ in range(2):
             subprocess.run(command, cwd=PROJECT_ROOT, env=environment, check=True, timeout=15)
 
-        assert set(inspect(engine).get_table_names()) == existing_names | {"staff_sessions"}
+        assert set(inspect(engine).get_table_names()) == existing_names | {"staff_sessions", "client_chat_sessions"}
         with session_factory() as session:
             ticket = TicketRepository(session).get_by_id(ticket_id)
             assert ticket is not None
