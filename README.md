@@ -100,6 +100,14 @@ python -m pip check
 python -m pytest -q
 ```
 
-Тесты подключаются к временным файлам SQLite и подменяют поставщика ИИ или HTTP-транспорт. Для их запуска работающая Ollama не требуется.
+Обычные тесты работают с временными файлами SQLite и подменяют поставщика ИИ или HTTP-транспорт.
+
+Для полного диалога с реальной локальной Ollama и временной SQLite запустите:
+
+```bash
+RUN_REAL_OLLAMA=1 python -m pytest -q tests/test_real_ollama_chat.py
+```
+
+Команда `python -m experiments.run --compare-a2` сравнивает A и A2 на основном наборе этапа 4.1. Формат отчёта описан в [документации эксперимента](experiments/README.md).
 
 Архитектура и границы текущего этапа описаны в [ARCHITECTURE.md](ARCHITECTURE.md).

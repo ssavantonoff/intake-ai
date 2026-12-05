@@ -8,9 +8,13 @@ from pydantic import TypeAdapter, ValidationError
 from app.ai.ollama import _reject_json_constant
 from app.ai.provider import Extraction
 from app.schemas.ticket import TicketCreate, TicketDraft
-from app.services.chat import INSTRUCTION_OVERRIDE, Snapshot, merge_extraction
+from app.services.chat import INSTRUCTION_OVERRIDE, Snapshot
+from app.services.grounding import merge_grounded
+from app.services.intake_evidence import requested_categories
+from app.services.source_text import find_source
 from app.services.phone import normalize_phone, phone_is_quoted
 
+from .control_a import merge_extraction
 from .scenarios import Gold, Scenario
 from .variants import FIELDS, TOPICS, Variant, unpack
 
@@ -104,7 +108,7 @@ def _raw_view(scenario: Scenario, data: dict) -> dict:
     return _assess(scenario.raw, values, grounded, corrections, scenario, errors=errors, invalid_fields=invalid_fields)
 
 
-def _program_view(scenario: Scenario, data: dict | None) -> dict:
+def _program_view(scenario: Scenario, data: dict | None, *, a2: bool = False) -> dict:
     draft = TicketDraft.model_validate(scenario.draft)
     snapshot = Snapshot(
         token_hash="experiment", conversation_id=CONVERSATION_ID, revision=0,
@@ -112,6 +116,7 @@ def _program_view(scenario: Scenario, data: dict | None) -> dict:
     )
     errors = []
     changes = {}
+    pending_fields = frozenset()
     pending = False
     topic = None
     if INSTRUCTION_OVERRIDE.search(scenario.message):
@@ -126,7 +131,13 @@ def _program_view(scenario: Scenario, data: dict | None) -> dict:
         else:
             topic = extraction.topic
             if topic == "service":
-                changes, pending = merge_extraction(snapshot, scenario.message, extraction)
+                if a2:
+                    changes, pending_fields = merge_grounded(
+                        draft, scenario.history, frozenset(), scenario.message, extraction,
+                    )
+                    pending = "phone" in pending_fields
+                else:
+                    changes, pending = merge_extraction(snapshot, scenario.message, extraction)
 
     values = {**scenario.draft, **changes}
     corrections = {key for key, value in changes.items() if key in scenario.draft and value != scenario.draft[key]}
@@ -138,7 +149,7 @@ def _program_view(scenario: Scenario, data: dict | None) -> dict:
         corrections.add("phone")
 
     ready = False
-    if topic == "service" and not pending and normalize_phone(values.get("phone", "")):
+    if topic == "service" and not (pending or pending_fields) and normalize_phone(values.get("phone", "")):
         try:
             TicketCreate.model_validate({**values, "conversation_id": CONVERSATION_ID})
         except ValidationError:
@@ -151,13 +162,17 @@ def _program_view(scenario: Scenario, data: dict | None) -> dict:
     report = _assess(scenario.expected_after, values, set(values), corrections, scenario, errors=errors)
     report["ticket_ready"] = ready
     report["phone_pending"] = pending
+    if a2:
+        report["pending_fields"] = sorted(pending_fields)
     report["expected_ticket_ready"] = scenario.ready
     report["expected_phone_pending"] = scenario.pending_phone
     report["full_correct"] &= ready == scenario.ready and pending == scenario.pending_phone
     return report
 
 
-def evaluate(scenario: Scenario, variant: Variant, content: str | None, failure: str | None = None) -> dict:
+def evaluate(
+    scenario: Scenario, variant: Variant, content: str | None, failure: str | None = None, *, compare_a2: bool = False,
+) -> dict:
     data = None
     if failure is None:
         try:
@@ -170,7 +185,55 @@ def evaluate(scenario: Scenario, variant: Variant, content: str | None, failure:
     raw = _raw_view(scenario, data) if data is not None else _assess(
         scenario.raw, {}, set(), set(), scenario, errors=[failure],
     )
-    return {"raw": raw, "after_validation": _program_view(scenario, data)}
+    primary = _program_view(scenario, data, a2=variant.id == "A2")
+    result = {"raw": raw, "after_validation": primary}
+    if compare_a2:
+        checked = primary if variant.id == "A2" else _program_view(scenario, data, a2=True)
+        result["after_a2_validation"] = checked
+        result["diagnostics"] = _diagnostics(scenario, data, raw, checked)
+    return result
+
+
+def _diagnostics(scenario: Scenario, data: dict | None, raw: dict, checked: dict) -> dict:
+    errors = {"understanding": [], "format": list(raw["errors"]), "source": [], "server": []}
+    if data is None or raw["fields"]["topic"]["actual"] not in TOPICS:
+        return errors
+
+    sources = [turn.content for turn in scenario.history if turn.role == "user"] + [scenario.message]
+    for key, field in raw["fields"].items():
+        value = field["actual"]
+        if not _matches(key, field["expected"], value):
+            errors["understanding"].append(key)
+        if key == "topic":
+            continue
+        entry = data.get(key)
+        if not isinstance(entry, dict) or value is None:
+            continue
+        quote = _text(entry.get("quote"))
+        span = find_source(quote, sources, history_allowed=not scenario.draft.get(key)) if quote else None
+        if span is None:
+            errors["source"].append(key)
+            continue
+        if key == "phone" and (canonical := normalize_phone(value)):
+            supported = phone_is_quoted(canonical, span.text)
+        elif key == "category":
+            supported = value in requested_categories(span.text)
+        else:
+            supported = key in {"description", "priority"} or _fold(value) in _fold(span.text)
+        if not supported:
+            errors["source"].append(key)
+
+    if set(raw["corrections"]) != set(scenario.corrections):
+        errors["understanding"].append("corrections")
+    for key, field in checked["fields"].items():
+        if not field["correct"] and (
+            key not in errors["understanding"] and key not in errors["source"] and f"invalid_{key}" not in errors["format"]
+            or raw["fields"][key]["actual"] is None and raw["fields"][key]["expected"] is None and field["fabricated"]
+        ):
+            errors["server"].append(key)
+    if not any(errors.values()) and not checked["full_correct"]:
+        errors["server"].append("dialogue_state")
+    return errors
 
 
 def summarize(trials: Iterable[dict]) -> dict:

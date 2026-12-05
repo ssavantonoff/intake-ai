@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 
 from app.ai.ollama import build_chat_payload
-from app.ai.prompt import MESSAGE_OVERHEAD, OUTPUT_RESERVE
+from app.ai.prompt import A2_PROMPT, MESSAGE_OVERHEAD, OUTPUT_RESERVE
 from app.config import Settings
 from app.schemas.ticket import TicketDraft
 
@@ -68,6 +68,9 @@ VARIANTS = {
         Variant("C", f"{CORE}\n{COMPACT}\n{EXAMPLES}", compact=True),
     )
 }
+
+
+STAGE_42 = {"A": VARIANTS["A"], "A2": Variant("A2", A2_PROMPT)}
 
 
 def build_payload(settings: Settings, scenario: Scenario, variant: Variant) -> dict:

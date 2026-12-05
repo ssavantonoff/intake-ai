@@ -19,6 +19,7 @@ from app.schemas.ticket import CustomerName, Device, Phone, TicketDraft
 Quote = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
 PHONE_CORRECTION_FIELDS = {"quote": TypeAdapter(Quote), "value": TypeAdapter(Phone)}
 CORRECTION_FLAG = TypeAdapter(bool)
+CATEGORY_VALUE = TypeAdapter(TicketCategory)
 
 
 def _blank(value: object) -> bool:
@@ -48,6 +49,11 @@ class Extraction(BaseModel):
     priority: ExtractedField[TicketPriority] | None = None
     _phone_correction_pending: bool = PrivateAttr(default=False)
     _device_evidence: Evidence | None = PrivateAttr(default=None)
+    _uncited_category: TicketCategory | None = PrivateAttr(default=None)
+
+    @property
+    def uncited_category(self) -> TicketCategory | None:
+        return self._uncited_category
 
     @property
     def phone_correction_pending(self) -> bool:
@@ -76,6 +82,18 @@ class Extraction(BaseModel):
         phone = data.get("phone")
         if "phone" in invalid and isinstance(phone, dict) and _is_correction(phone):
             extraction._phone_correction_pending = True
+
+        category = data.get("category")
+        if (
+            "category" in invalid and isinstance(category, dict)
+            and category.keys() <= {"value", "quote", "correction"} and _blank(category.get("quote"))
+        ):
+            try:
+                CORRECTION_FLAG.validate_python(category.get("correction", False))
+                extraction._uncited_category = CATEGORY_VALUE.validate_python(category.get("value"))
+            except ValidationError:
+                # A suggestion without a valid enum stays absent.
+                pass
 
         device = data.get("device")
         if (

@@ -1,3 +1,5 @@
+import json
+
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
@@ -20,14 +22,19 @@ class ConversationRepository:
     def get_by_id(self, conversation_id: str) -> Conversation | None:
         return self.session.get(Conversation, conversation_id)
 
-    def update_draft(self, conversation_id: str, draft: TicketDraft) -> Conversation | None:
+    def update_draft(
+        self, conversation_id: str, draft: TicketDraft, *, metadata: dict[str, list[str]] | None = None,
+    ) -> Conversation | None:
         fields = draft.model_dump(mode="json", exclude_unset=True)
-        if not fields:
+        if not fields and not metadata:
             return self.get_by_id(conversation_id)
 
-        json_arguments: list[str | None] = []
+        json_arguments = []
         for field, value in fields.items():
             json_arguments.extend((f"$.{field}", value))
+
+        for field, value in (metadata or {}).items():
+            json_arguments.extend((f"$.{field}", func.json(json.dumps(value))))
 
         # Применяем поля к текущему JSON в SQLite в рамках одного UPDATE.
         statement = (

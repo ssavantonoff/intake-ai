@@ -6,27 +6,22 @@ from pydantic import ValidationError
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 
-from app.ai.provider import AIInvalidResponse, AIProvider, ChatTurn, Extraction
+from app.ai.provider import (
+    AIInvalidResponse, AIProvider, AIRequestRejected, AITimeout, AIUnavailable, ChatTurn, Extraction,
+)
 from app.models import ClientChatSession
-from app.models.enums import ConversationState, MessageRole, TicketPriority
+from app.models.enums import ConversationState, MessageRole
 from app.repositories.chat_sessions import ChatSessionRepository
 from app.repositories.conversations import ConversationRepository
 from app.repositories.tickets import TicketRepository
 from app.schemas.chat import ChatHistory, ChatMessageRead, ChatReply, MessageCreate
 from app.schemas.ticket import TicketCreate, TicketDraft
 from app.security import generate_token, hash_session_token
-from app.services.device_names import device_from_quote, quoted_device
-from app.services.phone import mentions_phone_correction, normalize_phone, phone_is_quoted
-from app.services.urgency import read_priority
+from app.services.contact import read_contact
+from app.services.grounding import OFF_TOPIC, REQUIRED, correction_fields, merge_grounded, next_questions
+from app.services.phone import normalize_phone
 
-QUESTIONS = {
-    "device": "Какое устройство требует обслуживания?",
-    "description": "Что произошло с устройством и как проявляется неисправность?",
-    "customer_name": "Как к вам обращаться?",
-    "phone": "Укажите контактный телефон, например +7 (900) 123-45-67.",
-    "category": "Вам нужен ремонт, диагностика, обслуживание, консультация или другой вид помощи?",
-}
-OFF_TOPIC = "Я могу помочь с заявкой в сервисный центр. Расскажите, с чем нужна помощь."
+PENDING_KEY = "_pending_fields"
 CONFLICT = "Диалог изменился в другом запросе. Обновите историю и попробуйте снова."
 INSTRUCTION_OVERRIDE = re.compile(
     r"(?:игнорируй(?:те)?|забудь(?:те)?|отмени(?:те)?)\s+"
@@ -54,6 +49,11 @@ class Snapshot:
     phone_needs_correction: bool
     draft: TicketDraft
     history: tuple[ChatTurn, ...]
+    pending: frozenset[str] = frozenset()
+
+    @property
+    def pending_fields(self) -> frozenset[str]:
+        return self.pending | ({"phone"} if self.phone_needs_correction else set())
 
 
 class ChatService:
@@ -109,11 +109,15 @@ class ChatService:
         if INSTRUCTION_OVERRIDE.search(message):
             extraction = Extraction(topic="instruction")
         else:
-            result = await self.provider.extract(message, history=snapshot.history, draft=snapshot.draft)
+            usable_draft = snapshot.draft.model_copy(update=dict.fromkeys(snapshot.pending_fields))
             try:
+                result = await self.provider.extract(message, history=snapshot.history, draft=usable_draft)
                 extraction = Extraction.from_model_output(result)
-            except ValidationError:
-                raise AIInvalidResponse from None
+            except (AIInvalidResponse, AIRequestRejected, AITimeout, AIUnavailable, ValidationError) as error:
+                await run_in_threadpool(self._remember_withdrawals, snapshot, message)
+                if isinstance(error, ValidationError):
+                    raise AIInvalidResponse from None
+                raise
 
         return await run_in_threadpool(self._save, snapshot, message, extraction)
 
@@ -138,49 +142,85 @@ class ChatService:
                 revision=client.revision,
                 phone_needs_correction=client.phone_needs_correction,
                 draft=TicketDraft.model_validate(conversation.draft_data),
+                pending=frozenset(conversation.draft_data.get(PENDING_KEY, ())) & set(REQUIRED),
                 history=tuple(
                     ChatTurn(item.role, item.content)
                     for item in conversations.recent_messages(conversation.id, 12)
                 ),
             )
 
+    def _remember_withdrawals(self, snapshot: Snapshot, message: str) -> None:
+        pending = self._unverified_withdrawals(snapshot, message)
+        if pending == snapshot.pending_fields:
+            return
+        with self.sessions.begin() as session:
+            if not self._advance(session, snapshot, pending):
+                raise ChatConflict(CONFLICT)
+            self._update_draft(session, snapshot, {}, pending)
+
+    @staticmethod
+    def _unverified_withdrawals(snapshot: Snapshot, message: str) -> frozenset[str]:
+        pending = snapshot.pending_fields | correction_fields(message, snapshot.draft)
+        if read_contact(message, previous=snapshot.draft.phone).correction:
+            pending |= {"phone"}
+        return pending
+
+    @staticmethod
+    def _advance(session: Session, snapshot: Snapshot, pending: frozenset[str]) -> bool:
+        return ChatSessionRepository(session).advance(
+            token_hash=snapshot.token_hash,
+            conversation_id=snapshot.conversation_id,
+            revision=snapshot.revision,
+            phone_needs_correction="phone" in pending,
+        )
+
+    @staticmethod
+    def _update_draft(
+        session: Session, snapshot: Snapshot, changes: dict[str, str], pending: frozenset[str],
+    ) -> None:
+        ordinary_pending = pending - {"phone"}
+        metadata = {PENDING_KEY: sorted(ordinary_pending)} if ordinary_pending != snapshot.pending else None
+        if changes or metadata:
+            ConversationRepository(session).update_draft(
+                snapshot.conversation_id, TicketDraft.model_validate(changes), metadata=metadata,
+            )
+
     def _save(self, snapshot: Snapshot, message: str, extraction: Extraction) -> ChatReply:
-        phone_needs_correction = snapshot.phone_needs_correction
+        pending = snapshot.pending_fields
         changes = {}
         if extraction.topic == "service":
-            changes, phone_needs_correction = merge_extraction(snapshot, message, extraction)
+            changes, pending = merge_grounded(snapshot.draft, snapshot.history, pending, message, extraction)
+        elif extraction.topic == "off_topic":
+            # A mistaken topic classification cannot re-enable a clearly withdrawn value.
+            pending = self._unverified_withdrawals(snapshot, message)
         draft = snapshot.draft.model_copy(update=changes)
 
         with self.sessions.begin() as session:
-            if not ChatSessionRepository(session).advance(
-                token_hash=snapshot.token_hash,
-                conversation_id=snapshot.conversation_id,
-                revision=snapshot.revision,
-                phone_needs_correction=phone_needs_correction,
-            ):
+            if not self._advance(session, snapshot, pending):
                 raise ChatConflict(CONFLICT)
             conversations = ConversationRepository(session)
-            if changes:
-                conversations.update_draft(snapshot.conversation_id, TicketDraft.model_validate(changes))
+            self._update_draft(session, snapshot, changes, pending)
             conversations.add_message(snapshot.conversation_id, MessageCreate(role=MessageRole.USER, content=message))
-            reply = self._reply(session, snapshot, extraction.topic, draft, phone_needs_correction)
+            reply = self._reply(session, snapshot, extraction.topic, draft, pending)
             conversations.add_message(
                 snapshot.conversation_id, MessageCreate(role=MessageRole.ASSISTANT, content=reply.message)
             )
         return reply
 
     def _reply(
-        self, session: Session, snapshot: Snapshot, topic: str, draft: TicketDraft, phone_needs_correction: bool
+        self, session: Session, snapshot: Snapshot, topic: str, draft: TicketDraft, pending: frozenset[str]
     ) -> ChatReply:
         if topic != "service":
             return ChatReply(message=OFF_TOPIC, state=ConversationState.COLLECTING)
 
         phone = normalize_phone(draft.phone or "")
-        missing = [field for field in QUESTIONS if not (phone if field == "phone" else getattr(draft, field))]
-        if phone_needs_correction:
-            missing = ["phone", *(field for field in missing if field != "phone")]
+        missing = [
+            field for field in REQUIRED
+            if field in pending or not (phone if field == "phone" else getattr(draft, field))
+        ]
         if missing:
-            question = " ".join(QUESTIONS[field] for field in missing[:2])
+            missing.sort(key=lambda field: (field != "phone" or field not in pending, field not in pending))
+            question = next_questions(missing, snapshot.history)
             return ChatReply(message=question, state=ConversationState.COLLECTING)
 
         data = TicketCreate.model_validate({
@@ -194,67 +234,3 @@ class ChatService:
         )
         return ChatReply(message=confirmation, state=ConversationState.COMPLETED, ticket_id=ticket.id)
 
-
-def merge_extraction(
-    snapshot: Snapshot, message: str, extraction: Extraction
-) -> tuple[dict[str, str], bool]:
-    draft = snapshot.draft
-    changes: dict[str, str] = {}
-    name = extraction.customer_name
-    if name and name.quote in message and name.value.casefold() in name.quote.casefold() and (
-        draft.customer_name is None or name.correction
-    ):
-        changes["customer_name"] = name.value
-
-    device = extraction.device
-    if device and device.quote in message and (draft.device is None or device.correction):
-        wording = quoted_device(device.value, device.quote)
-        if wording is not None:
-            changes["device"] = wording
-    evidence = extraction.device_evidence
-    if evidence and (draft.device is None or evidence.correction):
-        wording = device_from_quote(evidence.quote, message)
-        if wording is not None:
-            changes["device"] = wording
-
-    phone = extraction.phone
-    correction_requested = extraction.phone_correction_pending or mentions_phone_correction(message) or bool(
-        phone and phone.correction
-    )
-    needs_phone = snapshot.phone_needs_correction or correction_requested
-    if phone and (draft.phone is None or needs_phone or phone.correction):
-        canonical = normalize_phone(phone.value)
-        quote_present = phone.quote in message
-        repeats_old = correction_requested and canonical == draft.phone and normalize_phone(message) != canonical
-        if canonical and quote_present and phone_is_quoted(canonical, phone.quote) and not repeats_old:
-            changes["phone"] = canonical
-            needs_phone = False
-        elif phone.correction or quote_present:
-            needs_phone = True
-
-    description = extraction.description
-    if description and description.quote in message:
-        if not draft.description or description.correction:
-            changes["description"] = description.quote
-        elif description.quote.casefold() not in draft.description.casefold():
-            combined = f"{draft.description}\n{description.quote}"
-            if len(combined) <= 5000:
-                changes["description"] = combined
-
-    category = extraction.category
-    if category and (
-        category.quote in message or category.quote in (draft.description or "")
-    ) and (draft.category is None or (category.correction and category.quote in message)):
-        changes["category"] = category.value
-
-    stated_priority = read_priority(message)
-    if stated_priority.value is not None:
-        changes["priority"] = stated_priority.value
-    elif not stated_priority.ambiguous:
-        priority = extraction.priority
-        if priority and priority.quote in message and (
-            draft.priority in (None, TicketPriority.UNSPECIFIED) or priority.correction
-        ):
-            changes["priority"] = priority.value
-
-    return changes, needs_phone

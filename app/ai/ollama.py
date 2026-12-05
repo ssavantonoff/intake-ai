@@ -4,7 +4,7 @@ from collections.abc import Sequence
 
 import httpx
 
-from app.ai.prompt import OUTPUT_RESERVE, build_messages
+from app.ai.prompt import A2_PROMPT, OUTPUT_RESERVE, SYSTEM_PROMPT, build_messages
 from app.ai.provider import AIInvalidResponse, AIRequestRejected, AITimeout, AIUnavailable, ChatTurn, Extraction
 from app.config import Settings
 from app.schemas.ticket import TicketDraft
@@ -37,11 +37,13 @@ OLLAMA_GENERATION_SCHEMA = {
 
 
 def build_chat_payload(
-    settings: Settings, message: str, *, history: Sequence[ChatTurn], draft: TicketDraft
+    settings: Settings, message: str, *, history: Sequence[ChatTurn], draft: TicketDraft,
+    system_prompt: str = SYSTEM_PROMPT,
 ) -> dict:
     return {
         "model": settings.ollama_model,
-        "messages": build_messages(message, history=history, draft=draft, num_ctx=settings.ollama_num_ctx),
+        "messages": build_messages(message, history=history, draft=draft, num_ctx=settings.ollama_num_ctx,
+                                   system_prompt=system_prompt),
         "think": settings.ollama_think,
         "stream": settings.ollama_stream,
         "options": {
@@ -78,7 +80,7 @@ class OllamaProvider:
     async def extract(
         self, message: str, *, history: Sequence[ChatTurn], draft: TicketDraft
     ) -> Extraction:
-        payload = build_chat_payload(self.settings, message, history=history, draft=draft)
+        payload = build_chat_payload(self.settings, message, history=history, draft=draft, system_prompt=A2_PROMPT)
         try:
             async with asyncio.timeout(self.settings.ollama_timeout_seconds):
                 response = await self.client.post("/api/chat", json=payload)

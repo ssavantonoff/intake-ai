@@ -4,14 +4,14 @@ import httpx
 import pytest
 
 from app.ai.ollama import build_chat_payload
-from app.ai.prompt import SYSTEM_PROMPT
+from app.ai.prompt import A2_PROMPT, SYSTEM_PROMPT
 from app.config import Settings
 from app.schemas.ticket import TicketDraft
 
 from .evaluate import evaluate, paired_results, summarize
 from .run import MODEL, run
 from .scenarios import SUITES, Scenario
-from .variants import COMPACT_SCHEMA, CORE, EXAMPLES, VARIANTS, build_payload
+from .variants import COMPACT_SCHEMA, CORE, EXAMPLES, STAGE_42, VARIANTS, build_payload
 
 
 def test_suites_are_disjoint_and_all_arms_receive_identical_context() -> None:
@@ -128,3 +128,44 @@ def test_unavailable_ollama_does_not_create_a_report(tmp_path) -> None:
 
     code = run(["--output", str(path)], transport=httpx.MockTransport(respond))
     assert code == 2 and not path.exists()
+
+
+def test_a2_comparison_keeps_inputs_and_control_metrics(tmp_path):
+    settings = Settings(_env_file=None, ollama_model=MODEL)
+    for case in SUITES["compare"]:
+        control = build_payload(settings, case, STAGE_42["A"])
+        revised = build_payload(settings, case, STAGE_42["A2"])
+        assert control["messages"][0]["content"] == SYSTEM_PROMPT
+        assert revised["messages"][0]["content"] == A2_PROMPT
+        assert control["messages"][1:] == revised["messages"][1:]
+        assert {k: v for k, v in control.items() if k != "messages"} == {
+            k: v for k, v in revised.items() if k != "messages"
+        }
+    assert all(case.message not in A2_PROMPT for case in (*SUITES["compare"], *SUITES["holdout"]))
+
+    def respond(request):
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": MODEL}]})
+        if request.url.path == "/api/version":
+            return httpx.Response(200, json={"version": "test"})
+        model_output = {
+            "topic": "service", "category": {"value": "diagnostics"},
+            "device": {"value": "Acer Aspire 5", "quote": "с ASUS"},
+        }
+        return httpx.Response(200, json={"message": {"content": json.dumps(model_output)}})
+
+    output = tmp_path / "compare-a2.json"
+    assert run(
+        ["--compare-a2", "--scenario", "01-laptop-full", "--output", str(output)],
+        transport=httpx.MockTransport(respond),
+    ) == 0
+    report = json.loads(output.read_text())
+    assert report["variants"] == ["A", "A2"]
+    assert report["scenarios"] == ["01-laptop-full"]
+    assert set(report["summary_shared_validation"]) == {"A", "A2"}
+    assert report["trials"][0]["after_validation"]["fields"]["category"]["actual"] is None
+    for row in report["trials"]:
+        assert row["after_a2_validation"]["fields"]["category"]["actual"] == "diagnostics"
+        assert "invalid_category" in row["diagnostics"]["format"]
+        assert {"category", "device"} <= set(row["diagnostics"]["source"])
+        assert "customer_name" in row["diagnostics"]["understanding"]

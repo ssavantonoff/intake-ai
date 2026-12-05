@@ -6,7 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.ai.ollama import OLLAMA_GENERATION_SCHEMA, OllamaProvider
-from app.ai.prompt import MESSAGE_OVERHEAD, OUTPUT_RESERVE, SYSTEM_PROMPT, build_messages
+from app.ai.prompt import A2_PROMPT, MESSAGE_OVERHEAD, OUTPUT_RESERVE, SYSTEM_PROMPT, build_messages
 from app.ai.provider import AIInvalidResponse, AIRequestRejected, AITimeout, AIUnavailable, ChatTurn, Extraction
 from app.config import Settings
 from app.models.enums import MessageRole
@@ -32,7 +32,7 @@ async def test_ollama_sends_local_structured_chat_request(test_settings: Setting
         assert body["options"] == {"temperature": 0, "num_ctx": 4096, "num_predict": OUTPUT_RESERVE}
         assert body["format"] == OLLAMA_GENERATION_SCHEMA
         assert "tools" not in body
-        assert body["messages"][0] == {"role": "system", "content": SYSTEM_PROMPT}
+        assert body["messages"][0] == {"role": "system", "content": A2_PROMPT}
         assert "Copy customer_name and device verbatim into value" in SYSTEM_PROMPT
         assert '{"value":"text","quote":"exact client text","correction":false}' in SYSTEM_PROMPT
         assert '{"quote":"exact symptoms and circumstances","correction":false}' in SYSTEM_PROMPT

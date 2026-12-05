@@ -24,7 +24,7 @@ pytestmark = pytest.mark.anyio
 HISTORY = "/api/chat/history"
 SEND = "/api/chat/message"
 RESET = "/api/chat/reset"
-FULL_MESSAGE = "Андрей, +7 (900) 000-00-01. Ноутбук Орбита треснул после падения."
+FULL_MESSAGE = "Андрей, +7 (900) 000-00-01. Ноутбук Орбита треснул после падения. Нужен ремонт."
 
 
 class FakeProvider:
@@ -58,7 +58,7 @@ def full_extraction():
         "phone": field("+79000000001", "+7 (900) 000-00-01"),
         "device": field("Ноутбук Орбита"),
         "description": {"quote": "треснул после падения"},
-        "category": field("repair", "треснул после падения"),
+        "category": field("repair", "Нужен ремонт"),
     }
 
 
@@ -121,7 +121,7 @@ async def test_device_normalization_preserves_client_wording(
     sentence = f"Мой {wording} треснул после падения."
     ai.responses.append({**full_extraction(), "device": field(normalized, sentence)})
 
-    response = await send(client, token, f"Андрей, +7 (900) 000-00-01. {sentence}")
+    response = await send(client, token, f"Андрей, +7 (900) 000-00-01. {sentence} Нужен ремонт.")
 
     assert response.status_code == 200 and response.json()["state"] == "completed"
     ticket = load_ticket(application, response.json()["ticket_id"])
@@ -159,12 +159,12 @@ async def test_collects_and_corrects_fields_across_messages(
     client: AsyncClient, application: FastAPI, ai: FakeProvider
 ) -> None:
     csrf = await bootstrap(client)
-    first = "Планшет Север не заряжается после поездки. По срокам не горит."
+    first = "Планшет Север не заряжается после поездки. Нужна диагностика. По срокам не горит."
     ai.responses.extend([
         {
             "topic": "service", "device": field("Планшет Север"),
             "description": {"quote": "не заряжается после поездки"},
-            "category": field("diagnostics", "не заряжается после поездки"),
+            "category": field("diagnostics", "Нужна диагностика"),
             "priority": field("low", "По срокам не горит"),
         },
         {"topic": "service", "customer_name": field("Виктор"), "device": None,
@@ -205,7 +205,7 @@ async def test_empty_qwen_fields_preserve_saved_contact(
             "phone": {"quote": None, "value": " ", "correction": correction},
             "device": field("айфон 13"),
             "description": {"quote": "Вчера уронил айфон 13, теперь экран полосит"},
-            "category": field("repair", "уронил айфон 13"),
+            "category": field("repair", "Нужно починить до завтра"),
             "priority": field("high", "Нужно починить до завтра"),
         },
     ])
@@ -369,7 +369,7 @@ async def test_invalid_phone_correction_keeps_old_value_but_blocks_completion(
         {"topic": "service", "phone": field("9000000002")},
     ])
     assert (await send(client, csrf, "Контакт 9000000001")).status_code == 200
-    response = await send(client, csrf, "Андрей, новый телефон 123. Ноутбук Орбита треснул после падения.")
+    response = await send(client, csrf, "Андрей, новый телефон 123. Ноутбук Орбита треснул после падения. Нужен ремонт.")
     assert response.status_code == 200 and response.json()["ticket_id"] is None
     assert "Укажите контактный телефон" in response.json()["message"]
     with application.state.session_factory() as session:
@@ -396,7 +396,7 @@ async def test_unconfirmed_valid_phone_correction_blocks_ticket_until_verified(
     ])
     assert (await send(client, csrf, "Контакт 9000000001")).status_code == 200
     correction = await send(
-        client, csrf, "Андрей, новый телефон 9000000003. Ноутбук Орбита треснул после падения."
+        client, csrf, "Андрей, новый телефон 9000000003. Ноутбук Орбита треснул после падения. Нужен ремонт."
     )
 
     assert correction.status_code == 200 and correction.json()["ticket_id"] is None
@@ -430,7 +430,7 @@ async def test_blank_phone_correction_stays_pending_until_verified(
     ])
     assert (await send(client, csrf, "Контакт 9000000001")).status_code == 200
     response = await send(
-        client, csrf, "Андрей, у меня новый телефон. Ноутбук Орбита треснул после падения."
+        client, csrf, "Андрей, у меня новый телефон. Ноутбук Орбита треснул после падения. Нужен ремонт."
     )
 
     assert response.status_code == 200 and response.json()["ticket_id"] is None
@@ -464,7 +464,7 @@ async def test_missing_or_unproven_phone_change_keeps_ticket_open_and_saves_othe
     ])
     assert (await send(client, csrf, "Контакт 9000000001")).status_code == 200
     result = await send(
-        client, csrf, "Андрей, новый номер телефона, старый 9000000001. Ноутбук Орбита треснул после падения."
+        client, csrf, "Андрей, новый номер телефона, старый 9000000001. Ноутбук Орбита треснул после падения. Нужен ремонт."
     )
 
     assert result.status_code == 200 and result.json()["ticket_id"] is None
@@ -684,3 +684,66 @@ async def test_db_failure_rolls_back_ticket_completion_and_messages(
 
     response = await send(client, token, FULL_MESSAGE)
     assert response.status_code == 200 and response.json()["state"] == "completed"
+
+
+async def test_failed_model_cannot_leave_withdrawn_device_eligible_for_ticket(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider,
+) -> None:
+    token = await bootstrap(client)
+    ai.responses.extend([
+        {
+            "topic": "service",
+            "device": field("Диктофон Сфера"),
+            "description": {"quote": "гаснет после записи"},
+            "category": field("repair", "Нужен ремонт"),
+        },
+        {"topic": "broken"},
+        {"topic": "service"},
+        {"topic": "service", "device": field("Диктофон Вектор")},
+    ])
+    first = await send(client, token, "Нужен ремонт. Диктофон Сфера гаснет после записи. Для связи 9010000121.")
+    assert first.json()["ticket_id"] is None
+    failed = await send(client, token, "Указал модель неверно. Название сообщу позже.")
+    assert failed.status_code == 502
+
+    correction = await send(client, token, "Меня зовут Виталий.")
+    assert correction.json()["ticket_id"] is None
+    assert "устройство" in correction.json()["message"]
+    with application.state.session_factory() as session:
+        assert session.scalar(select(func.count(Ticket.id))) == 0
+        assert session.scalar(select(Conversation)).draft_data["_pending_fields"] == ["device"]
+
+    final = await send(client, token, "Диктофон Вектор.")
+    assert final.json()["state"] == "completed"
+    ticket = load_ticket(application, final.json()["ticket_id"])
+    assert ticket.device == "Диктофон Вектор" and ticket.phone == "+79010000121"
+
+
+async def test_category_clarification_is_neutral_and_the_question_does_not_repeat(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider,
+) -> None:
+    token = await bootstrap(client)
+    ai.responses.extend([
+        {
+            "topic": "service",
+            "device": field("Диктофон Сфера"),
+            "description": {"quote": "перестал писать после обновления"},
+            "category": field("repair", "перестал писать после обновления"),
+        },
+        {"topic": "service"},
+        {"topic": "service"},
+        {"topic": "service", "category": field("consultation", "Консультация")},
+    ])
+    first = await send(
+        client, token, "Меня зовут Леонид. Контакт 9010000122. Диктофон Сфера перестал писать после обновления.",
+    )
+    second = await send(client, token, "Пока затрудняюсь ответить.")
+    third = await send(client, token, "Ещё думаю.")
+    assert all(result.json()["ticket_id"] is None for result in (first, second, third))
+    replies = [result.json()["message"] for result in (first, second, third)]
+    assert len(set(replies)) == 3
+    assert "узнать условия" in replies[0] and replies[2].count("?") == 0
+
+    final = await send(client, token, "Консультация.")
+    assert final.json()["state"] == "completed"
+    assert load_ticket(application, final.json()["ticket_id"]).category == "consultation"
