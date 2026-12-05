@@ -1,10 +1,11 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal, Protocol, Self
+from typing import Annotated, Any, Literal, Protocol, Self, get_args
 
 from pydantic import (
     BaseModel,
     ConfigDict,
+    Field,
     ModelWrapValidatorHandler,
     PrivateAttr,
     StringConstraints,
@@ -15,6 +16,9 @@ from pydantic import (
 
 from app.models.enums import MessageRole, TicketCategory, TicketPriority
 from app.schemas.ticket import CustomerName, Device, Phone, TicketDraft
+
+WithdrawalField = Literal["customer_name", "phone", "device", "description", "category"]
+WITHDRAWAL_FIELDS = get_args(WithdrawalField)
 
 Quote = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
 PHONE_CORRECTION_FIELDS = {"quote": TypeAdapter(Quote), "value": TypeAdapter(Phone)}
@@ -47,6 +51,7 @@ class Extraction(BaseModel):
     description: Evidence | None = None
     category: ExtractedField[TicketCategory] | None = None
     priority: ExtractedField[TicketPriority] | None = None
+    withdrawals: dict[WithdrawalField, Quote] = Field(default_factory=dict)
     _phone_correction_pending: bool = PrivateAttr(default=False)
     _device_evidence: Evidence | None = PrivateAttr(default=None)
     _uncited_category: TicketCategory | None = PrivateAttr(default=None)

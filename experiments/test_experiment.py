@@ -138,8 +138,8 @@ def test_a2_comparison_keeps_inputs_and_control_metrics(tmp_path):
         assert control["messages"][0]["content"] == SYSTEM_PROMPT
         assert revised["messages"][0]["content"] == A2_PROMPT
         assert control["messages"][1:] == revised["messages"][1:]
-        assert {k: v for k, v in control.items() if k != "messages"} == {
-            k: v for k, v in revised.items() if k != "messages"
+        assert {k: v for k, v in control.items() if k not in {"messages", "format"}} == {
+            k: v for k, v in revised.items() if k not in {"messages", "format"}
         }
     assert all(case.message not in A2_PROMPT for case in (*SUITES["compare"], *SUITES["holdout"]))
 
@@ -160,7 +160,11 @@ def test_a2_comparison_keeps_inputs_and_control_metrics(tmp_path):
         transport=httpx.MockTransport(respond),
     ) == 0
     report = json.loads(output.read_text())
-    assert report["variants"] == ["A", "A2"]
+    assert report["variants"] == ["A", "A2"] and report["format_version"] == 3
+    assert report["paired_shared_validation"]["A -> A2"]["paired_cases"] == 1
+    assert control["format"]["properties"] == {
+        field: shape for field, shape in revised["format"]["properties"].items() if field != "withdrawals"
+    }
     assert report["scenarios"] == ["01-laptop-full"]
     assert set(report["summary_shared_validation"]) == {"A", "A2"}
     assert report["trials"][0]["after_validation"]["fields"]["category"]["actual"] is None
@@ -169,3 +173,26 @@ def test_a2_comparison_keeps_inputs_and_control_metrics(tmp_path):
         assert "invalid_category" in row["diagnostics"]["format"]
         assert {"category", "device"} <= set(row["diagnostics"]["source"])
         assert "customer_name" in row["diagnostics"]["understanding"]
+
+
+def test_shared_raw_criteria_accept_history_and_normalization_for_either_prompt():
+    from .scenarios import turns
+
+    case = Scenario(
+        "prior", "Продолжим заполнение.", {"device": "Ноутбук Dell"},
+        history=turns("У меня Ноутбук   Dell.", "Можно уточнить, что вам нужно?"),
+    )
+    content = json.dumps({"topic": "service", "device": {"value": "ноутбук dell", "quote": "ноутбук dell"}})
+    for variant in STAGE_42.values():
+        result = evaluate(case, variant, content, compare_a2=True)
+        assert not result["raw"]["fields"]["device"]["correct"]
+        assert result["raw_a2_criteria"]["fields"]["device"]["correct"]
+        assert result["after_a2_validation"]["fields"]["device"]["actual"] == "Ноутбук   Dell"
+        assert not result["diagnostics"]["source"]
+
+    superseded = Scenario(
+        "superseded", "Указанная модель неверная.", {"device": None}, history=case.history,
+    )
+    result = evaluate(superseded, STAGE_42["A2"], content, compare_a2=True)
+    assert not result["raw_a2_criteria"]["fields"]["device"]["correct"]
+    assert result["after_a2_validation"]["fields"]["device"]["actual"] is None

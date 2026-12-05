@@ -17,10 +17,12 @@ RETRACTED = re.compile(
 )
 REPLACEMENT = re.compile(r"\b(?:новый|другой|актуальный|правильный|теперь|вместо|замените|исправьте)\b", re.I)
 WITHHELD = re.compile(
-    r"\b(?:телефон(?:а)?|номер|контакт)\s+(?:пока\s+)?(?:не\s+(?:оставляю|даю|указан|верен|"
-    r"актуален|используйте|записан|сообщу)|удалите)"
-    r"|\b(?:удалите|уберите|не\s+используйте|не\s+звоните\s+на)\s+(?:(?:мой|старый|этот)\s+)?"
-    r"(?:номер|телефон|контакт)", re.I
+    r"\b(?:телефон(?:а)?|номер|контакт)\s+(?:(?:пока|больше|уже)\s+){0,2}(?:не\s+(?:оставляю|даю|указан|верен|мо[йяё]|"
+    r"актуален|действует|работает|используйте|записан|сообщу|принадлежит)|удалите|"
+    r"(?:телефона\s+)?(?:поменялся|сменился|уточню|указан\s+(?:неверно|с\s+ошибкой)))"
+    r"|\b(?:удалите|уберите|забудьте|сотрите|не\s+используйте|(?:больше\s+)?не\s+звоните\s+(?:на|по))"
+    r"\s+(?:(?:мой|моему|старый|старому|прошлый|прежнему|этот|этому)\s+)?"
+    r"(?:номер(?:у|а)?|телефон(?:у|а)?|контакт(?:у|а)?)\b", re.I
 )
 BOUNDARY = re.compile(r"[.!?;\n]")
 INVALID_CONTACT = re.compile(r"^\s*(?:[:—=]\s*)?\+?\d", re.I)
@@ -47,6 +49,16 @@ def read_contact(
     message: str, *, asked: bool = False, previous: str | None = None, pending: bool = False,
 ) -> Contact:
     correction = mentions_phone_correction(message) or bool(WITHHELD.search(message))
+    if previous:
+        for clause in BOUNDARY.split(message):
+            for item in _IN_TEXT.finditer(clause):
+                if normalize_phone(item[0]) != normalize_phone(previous):
+                    continue
+                before, after = clause[:item.start()], clause[item.end():]
+                if re.search(r"\bне\s+(?:звоните\s+(?:(?:по|на)\s+)?|используйте\s+)?$", before, re.I) or re.match(
+                    r"\s*[,—:]?\s*(?:(?:уже|больше)\s+)?(?:не\s+(?:мой|актуален|действует|звоните|используйте|нужен)|неверен)\b", after, re.I,
+                ):
+                    correction = True
     correction |= any(
         (REPLACEMENT.search(part) and CONTACT.search(part) or CONTEXT_NUMBER.search(part))
         and not (NOT_CONTACT.search(part) or IDENTIFIER.search(part))
@@ -81,6 +93,8 @@ def read_contact(
                 bool(re.search(r"\b(?:старый|прежний|предыдущий)\b", prefix, re.I))
                 and not REPLACEMENT.search(prefix)
             )
+            if correction and previous and number == normalize_phone(previous):
+                is_old = True
             if is_old:
                 rejected.add(number)
                 correction |= previous is not None

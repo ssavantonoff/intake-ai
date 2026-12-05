@@ -10,7 +10,8 @@ from app.services.device_names import (
     DEVICE_WORD, device_from_quote, quoted_device,
 )
 from app.services.intake_evidence import (
-    ACTION, CORRECTION, FIELD_WORDS, INTENTS, NAME_CLAIM, RETRACTION, WITHDRAWAL_COMMAND, requested_categories,
+    ACTION, CORRECTION, FIELD_WORDS, INTENTS, NAME_CLAIM, RETRACTION, WITHDRAWAL_COMMAND,
+    negated_intent, requested_categories,
 )
 from app.services.phone import normalize_phone, phone_is_quoted
 from app.services.source_text import SourceSpan, find_source, matches_in
@@ -18,14 +19,14 @@ from app.services.urgency import read_priority
 
 REQUIRED = ("device", "description", "customer_name", "phone", "category")
 QUESTION_VOICES = {
-    "device": ("Какое устройство требует обслуживания?", "Напишите тип и модель устройства."),
-    "description": ("Что произошло с устройством и как проявляется неисправность?",
-                    "Опишите, что вы заметили и когда это началось."),
+    "device": ("Какое устройство у вас?", "Напишите тип и модель устройства."),
+    "description": ("Что вы хотите сделать или узнать? Если с устройством что-то происходит, опишите это.",
+                    "Расскажите подробнее, с чем вам помочь."),
     "customer_name": ("Как к вам обращаться?", "Напишите имя для заявки."),
     "phone": ("Укажите контактный телефон, например +7 (900) 123-45-67.",
               "Укажите контактный телефон для связи. Можно написать только номер."),
-    "category": ("С чем помочь: хотите разобраться в причине, узнать условия или заказать услугу?",
-                 "Какой результат вы хотите получить от сервисного центра?"),
+    "category": ("Какой помощи вы ждёте от сервисного центра?",
+                 "Какой результат вы хотите получить?"),
 }
 OFF_TOPIC = "Я могу помочь с заявкой в сервисный центр. Расскажите, с чем нужна помощь."
 WAITING = "Когда будете готовы, пришлите недостающие данные одним сообщением."
@@ -34,13 +35,33 @@ NAME_FOLLOWUP = re.compile(r"[А-ЯЁA-Z][а-яёa-z]+(?:[- ][А-ЯЁA-Z][а-я�
 TYPED_DEVICES = DEVICE_TYPES | {"пк", "проектор", "сканер", "роутер", "мфу"}
 CLAUSE_END = re.compile(r"[.!?;\n]")
 
+CONTRAST = re.compile(r"\bне\b[^.!?;\n]*?[,—]\s*а\s+", re.I)
+UNSCOPED_RETRACTION = re.compile(
+    r"^\s*(?:я\s+)?(?:ошиб(?:ся|лась)|перепутал[аи]?|указал[аи]?\s+неверно|"
+    r"сказал[аи]?\s+неверно|не\s+так\s+написал[аи]?|это\s+(?:неверно|не\s+то)|указанные\s+данные\s+неверны)\s*(?:[,.:;!]|$)", re.I
+)
+MISSING_DETAIL = re.compile(
+    r"^(?:не\s+знаю|не\s+помню|пока\s+неясно|(?:пока\s+)?нет\s+данных|"
+    r"(?:позже\s+)?(?:уточню|сообщу|напишу)(?:\s+позже)?)[.!]?\s*$", re.I
+)
+REPLACEMENT_LABELS = {
+    "device": re.compile(r"\b(?:устройство|модель|марка)\s*[:—]\s*(?P<value>[^.!?;\n]+)", re.I),
+    "description": re.compile(r"\b(?:описание|обстоятельства|симптомы)\s*[:—]\s*(?P<value>[^.!?;\n]+)", re.I),
+}
 
-def next_questions(missing: Sequence[str], history: Sequence[ChatTurn]) -> str:
+
+def asked_questions(reply: str) -> frozenset[str]:
+    return frozenset(voice for voices in QUESTION_VOICES.values() for voice in voices if voice in reply)
+
+
+def next_questions(
+    missing: Sequence[str], history: Sequence[ChatTurn], already_asked: frozenset[str] = frozenset(),
+) -> str:
     asked = [turn.content for turn in history if turn.role == MessageRole.ASSISTANT]
     questions = []
     for field in missing:
         for question in QUESTION_VOICES[field]:
-            if not any(question in reply for reply in asked):
+            if question not in already_asked and not any(question in reply for reply in asked):
                 questions.append(question)
                 break
         if len(questions) == 2:
@@ -63,36 +84,77 @@ def client_turns(history: Sequence[ChatTurn], message: str) -> tuple[list[str], 
     return [*sources, message], [*prompts, preceding]
 
 
-def correction_fields(message: str, draft: TicketDraft, extraction: Extraction | None = None) -> set[str]:
-    clauses = CLAUSE_END.split(message)
+def _same_value(left: str, right: str) -> bool:
+    return " ".join(left.casefold().split()) == " ".join(right.casefold().split())
+
+
+def correction_fields(message: str, draft: TicketDraft) -> set[str]:
+    """Find a withdrawal or a revision from the client text, without model flags."""
     targets = set()
-    for clause in clauses:
-        if not (CORRECTION.search(clause) or RETRACTION.search(clause)):
-            continue
-        scoped = {key for key, pattern in FIELD_WORDS.items() if pattern.search(clause)}
-        if not scoped and not CONTACT.search(clause):
-            for key in ("customer_name", "device"):
-                if (old := getattr(draft, key)) and matches_in(clause, old):
-                    scoped.add(key)
-            if requested_categories(clause) or (draft.category and INTENTS[draft.category].search(clause)):
-                scoped.add("category")
-            # An explicit correction of a stated symptom can omit a field label.
-            if not scoped and (old := draft.description) and any(
-                matches_in(clause, part) for part in old.splitlines()
+    contact = read_contact(message, previous=draft.phone)
+    if contact.correction or (
+        draft.phone and CONTACT.search(message)
+        and (contact.unresolved or (contact.value and contact.value != normalize_phone(draft.phone)))
+    ):
+        targets.add("phone")
+    if draft.customer_name and any(
+        not _same_value(claim["name"], draft.customer_name) for claim in NAME_CLAIM.finditer(message)
+    ):
+        targets.add("customer_name")
+
+    for key, label in REPLACEMENT_LABELS.items():
+        old = getattr(draft, key)
+        if old and any(
+            not _same_value(match["value"].strip(), old)
+            and not re.search(r"\b(?:ещ[её]|также|добавлю)\s+$", message[:match.start()], re.I)
+            for match in label.finditer(message)
+        ):
+            targets.add(key)
+
+    for clause in CLAUSE_END.split(message):
+        revised = bool(CORRECTION.search(clause) or RETRACTION.search(clause) or CONTRAST.search(clause))
+        for key in ("customer_name", "device", "description"):
+            old = getattr(draft, key)
+            if old and any(
+                is_withdrawn(span, clause) for part in old.splitlines() for span in matches_in(clause, part)
             ):
-                scoped.add("description")
-        targets.update(scoped)
-    # A short correction can name the old value or explicitly negate the previous
-    # description without using a field label.
+                targets.add(key)
+            if revised and FIELD_WORDS[key].search(clause):
+                targets.add(key)
+            if old and revised and any(matches_in(clause, part) for part in old.splitlines()):
+                targets.add(key)
+            if key == "device" and old and CONTRAST.search(clause):
+                for token in DEVICE_WORD.findall(old):
+                    if len(token) >= 3 and any(is_withdrawn(span, clause) for span in matches_in(clause, token)):
+                        targets.add(key)
+                        break
+        if revised and FIELD_WORDS["category"].search(clause):
+            targets.add("category")
+        if draft.category:
+            intent = requested_categories(clause)
+            old_intent = INTENTS[draft.category]
+            withdraws_intent = old_intent.search(clause) and (
+                RETRACTION.search(clause) or WITHDRAWAL_COMMAND.search(clause) or negated_intent(clause, draft.category)
+            )
+            if withdraws_intent or (revised and intent and intent != {draft.category}):
+                targets.add("category")
+
     if not targets and draft.description and not (CONTACT.search(message) or ACTION.search(message)):
         if re.match(r"^\s*нет\s*[,.:]", message, re.I) and re.search(r"\b(?:точнее|на\s+самом\s+деле)\b", message, re.I):
             targets.add("description")
-    if extraction:
-        for key in ("customer_name", "device", "description", "category"):
-            field = getattr(extraction, key) or (extraction.device_evidence if key == "device" else None)
-            if field and field.correction and (CORRECTION.search(message) or RETRACTION.search(message)):
-                targets.add(key)
+    if not targets and UNSCOPED_RETRACTION.search(message):
+        # The client withdrew earlier information, but did not identify which value.
+        targets.update(key for key in REQUIRED if getattr(draft, key))
     return targets
+
+
+def confirmed_withdrawals(message: str, draft: TicketDraft, extraction: Extraction) -> set[str]:
+    result = set()
+    for key, quote in extraction.withdrawals.items():
+        span = find_source(quote, [message], history_allowed=False)
+        if span and not UNSCOPED_RETRACTION.fullmatch(span.text) and key in correction_fields(span.text, draft):
+            result.add(key)
+    return result
 
 
 def is_withdrawn(span: SourceSpan, message: str) -> bool:
@@ -100,7 +162,7 @@ def is_withdrawn(span: SourceSpan, message: str) -> bool:
     after = message[span.end:]
     return bool(
         re.search(r"\b(?:не|кроме|вместо|раньше|ранее|прежн(?:ий|яя|ее)|не\s+указывайте)\s+(?:(?:мой|моя|моё|этот)\s+)?$", before, re.I)
-        or re.match(r"^\s*[,—:]?\s*(?:не\s+(?:мо[йяё]|актуальн\w*|верн\w*)|неверн\w*)\b", after, re.I)
+        or re.match(r"^\s*[,—:]?\s*(?:(?:мне|уже|больше)\s+)*(?:не\s+(?:мо[йяё]|актуальн\w*|верн\w*|нуж\w*|треб\w*)|неверн\w*|ошибочн\w*|неправильн\w*)\b", after, re.I)
         or WITHDRAWAL_COMMAND.search(CLAUSE_END.split(before)[-1])
     )
 
@@ -145,6 +207,28 @@ def device_value(value: str | None, span: SourceSpan, message: str) -> str | Non
                 return None
             return DEVICE_VALUE.validate_python(candidate)
     return part
+
+
+def _labelled_device(span: SourceSpan, message: str) -> str | None:
+    if value := device_value(None, span, message):
+        return value
+    # A client-labelled name can include an unfamiliar manufacturer or model family.
+    if AFTER_AMBIGUITY.match(message[span.end:]) or BEFORE_AMBIGUITY.search(message[:span.start]):
+        return None
+    words = span.text.split()
+    if not 3 <= len(words) <= 7 or len(span.text) > 200:
+        return None
+    for count in (2, 1):
+        type_name = " ".join(words[:count]).casefold()
+        type_name = DEVICE_ALIASES.get(type_name, type_name)
+        model = words[count:]
+        if (
+            type_name in TYPED_DEVICES and model
+            and all(re.fullmatch(r"[a-z0-9][a-z0-9.+-]*", word, re.I) for word in model)
+            and any(re.search(r"[0-9]", word) for word in model)
+        ):
+            return DEVICE_VALUE.validate_python(span.text)
+    return None
 
 
 def _recover_name(
@@ -215,18 +299,40 @@ def _superseded(key: str, source: str, later: str, draft: TicketDraft) -> bool:
     return False
 
 
+def eligible_source(
+    key: str, quote: str, sources: Sequence[str], draft: TicketDraft,
+    pending: set[str] | frozenset[str] = frozenset(),
+) -> SourceSpan | None:
+    span = find_source(quote, sources, history_allowed=not getattr(draft, key) and key not in pending)
+    if span and not any(
+        _superseded(key, sources[span.turn], later, draft) or UNSCOPED_RETRACTION.search(later)
+        for later in sources[span.turn + 1:]
+    ):
+        return span
+    return None
+
+
 def merge_grounded(
     draft: TicketDraft, history: Sequence[ChatTurn], pending_fields: frozenset[str],
     message: str, extraction: Extraction,
 ) -> tuple[dict[str, str], frozenset[str]]:
     changes: dict[str, str] = {}
     pending = set(pending_fields)
-    corrected = correction_fields(message, draft, extraction)
+    withdrawals = confirmed_withdrawals(message, draft, extraction)
+    corrected = correction_fields(message, draft) | withdrawals
+    for key in ("customer_name", "device", "description", "category"):
+        field = getattr(extraction, key) or (extraction.device_evidence if key == "device" else None)
+        if (
+            field and field.correction and (CORRECTION.search(message) or RETRACTION.search(message) or CONTRAST.search(message))
+            and find_source(field.quote, [message], history_allowed=False)
+        ):
+            corrected.add(key)
     pending.update(corrected)
     sources, prompts = client_turns(history, message)
-    current_turn = len(sources) - 1
 
     phone, pending_phone = _ground_contact(draft, pending, sources, prompts, extraction)
+    if "phone" in withdrawals:
+        phone, pending_phone = None, True
     if phone:
         changes["phone"] = phone
     if pending_phone:
@@ -237,17 +343,13 @@ def merge_grounded(
     for key in ("customer_name", "device", "description", "category"):
         old = getattr(draft, key)
         field = getattr(extraction, key) or (extraction.device_evidence if key == "device" else None)
-        if not field or (old and key not in pending and key != "description"):
+        if key in withdrawals or not field or (old and key not in pending and key != "description"):
             continue
         # Older client text can fill a gap, but never resolve a current withdrawal or replace saved data.
-        span = find_source(field.quote, sources, history_allowed=not old and key not in pending)
+        span = eligible_source(key, field.quote, sources, draft, pending)
         if not span:
             continue
         source = sources[span.turn]
-        if span.turn != current_turn and any(
-            _superseded(key, source, later, draft) for later in sources[span.turn + 1:]
-        ):
-            continue
         if key == "customer_name":
             names = matches_in(span.text, field.value)
             if len(names) != 1:
@@ -261,9 +363,6 @@ def merge_grounded(
             value = device_value(getattr(field, "value", None), span, source)
         elif key == "category":
             candidates = requested_categories(source)
-            if key in pending and CORRECTION.search(source):
-                # Consider the explicit replacement from its own clause.
-                candidates = requested_categories(source[span.start:])
             value = field.value if (
                 candidates == {field.value} and field.value in requested_categories(span.text)
                 and not is_withdrawn(span, source)
@@ -271,6 +370,8 @@ def merge_grounded(
         else:
             if key in pending and (
                 is_withdrawn(span, source) or WITHDRAWAL_COMMAND.search(span.text)
+                or MISSING_DETAIL.fullmatch(span.text) or UNSCOPED_RETRACTION.fullmatch(span.text)
+                or FIELD_WORDS["description"].fullmatch(span.text)
                 or (FIELD_WORDS["description"].search(span.text) and RETRACTION.search(span.text))
             ):
                 continue
@@ -291,7 +392,43 @@ def merge_grounded(
     ):
         changes["category"] = extraction.uncited_category
 
-    if "customer_name" not in changes and (not draft.customer_name or "customer_name" in pending):
+    if "category" in pending and "category" not in withdrawals:
+        candidates = requested_categories(message)
+        if len(candidates) == 1:
+            category = next(iter(candidates))
+            if category != draft.category or "category" not in corrected:
+                changes["category"] = category
+                pending.discard("category")
+
+    for key, label in REPLACEMENT_LABELS.items():
+        if key not in pending or key in withdrawals:
+            continue
+        labels = list(label.finditer(message))
+        labelled = len(labels) == 1
+        if labelled:
+            proposed = labels[0]["value"].strip()
+        elif key == "device" and key in corrected and (contrast := CONTRAST.search(message)):
+            proposed = CLAUSE_END.split(message[contrast.end():], maxsplit=1)[0].strip()
+        else:
+            continue
+        span = find_source(proposed, [message], history_allowed=False)
+        if not span or is_withdrawn(span, message) or RETRACTION.search(span.text):
+            continue
+        if key == "device":
+            value = _labelled_device(span, message) if labelled else device_value(None, span, message)
+        else:
+            value = span.text
+        if (
+            value and not MISSING_DETAIL.fullmatch(value) and not CORRECTION.search(value)
+            and not _same_value(value, getattr(draft, key) or "")
+        ):
+            changes[key] = value
+            pending.discard(key)
+
+    if (
+        "customer_name" not in changes and "customer_name" not in withdrawals
+        and (not draft.customer_name or "customer_name" in pending)
+    ):
         name = _recover_name(sources, prompts, history_allowed="customer_name" not in pending, old=draft.customer_name)
         if name:
             changes["customer_name"] = name

@@ -74,8 +74,11 @@ def _request(client: httpx.Client, scenario: Scenario, variant: Variant, payload
 def _write(path: Path, report: dict) -> None:
     report["summary"] = summarize(report["trials"])
     report["paired_results"] = paired_results(report["trials"])
-    if report["format_version"] == 2:
-        shared = [{**row, "after_validation": row["after_a2_validation"]} for row in report["trials"]]
+    if report["format_version"] == 3:
+        shared = [
+            {**row, "raw": row["raw_a2_criteria"], "after_validation": row["after_a2_validation"]}
+            for row in report["trials"]
+        ]
         report["summary_shared_validation"] = summarize(shared)
         report["paired_shared_validation"] = paired_results(shared)
         report["error_counts"] = {
@@ -146,7 +149,7 @@ def run(argv: list[str] | None = None, *, transport: httpx.BaseTransport | None 
             return 2
 
         report = {
-            "format_version": 2 if compare_a2 else 1, "started_at": now.isoformat(), "model": MODEL, "ollama_version": version,
+            "format_version": 3 if compare_a2 else 1, "started_at": now.isoformat(), "model": MODEL, "ollama_version": version,
             "split": args.split, "variants": [variant.id for variant in variants],
             "scenarios": [scenario.id for scenario in scenarios],
             "timeout_seconds": args.timeout, "finished": False, "summary": {}, "paired_results": {}, "trials": [],
@@ -169,8 +172,10 @@ def run(argv: list[str] | None = None, *, transport: httpx.BaseTransport | None 
                     if row["failure"]:
                         outcome = row["failure"]
                     else:
-                        raw = "✓" if row["raw"]["full_correct"] else "✗"
-                        checked = "✓" if row["after_validation"]["full_correct"] else "✗"
+                        raw_stage = "raw_a2_criteria" if compare_a2 else "raw"
+                        checked_stage = "after_a2_validation" if compare_a2 else "after_validation"
+                        raw = "✓" if row[raw_stage]["full_correct"] else "✗"
+                        checked = "✓" if row[checked_stage]["full_correct"] else "✗"
                         outcome = f"модель {raw}, после проверки {checked}"
                     print(f"{outcome} | {row['elapsed_seconds']:.2f} с", flush=True)
         except KeyboardInterrupt:

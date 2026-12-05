@@ -121,3 +121,65 @@ def test_off_topic_source_is_never_recovered_as_intake_data():
         "customer_name": {"quote": "Олег", "value": "Олег"},
     }, history=history)
     assert not changes
+
+
+@pytest.mark.parametrize(("key", "old", "message", "response", "expected"), [
+    ("customer_name", "Валентина", "Меня зовут Алла, а не Валентина.", {}, "Алла"),
+    ("device", "Ноутбук Север", "Не ноутбук, а планшет Samsung Tab S9.",
+     {"device": {"value": "планшет Samsung Tab S9", "quote": "планшет Samsung Tab S9"}}, "планшет Samsung Tab S9"),
+    ("description", "Не включается", "Нет, точнее: включается, но экран белый.",
+     {"description": {"quote": "включается, но экран белый"}}, "включается, но экран белый"),
+    ("category", "repair", "Ремонт не нужен. Можно ли заменить аккумулятор самостоятельно?", {}, "consultation"),
+    ("phone", "+79010001221", "Сменил номер телефона: 9010001222.", {}, "+79010001222"),
+])
+def test_replacement_without_model_correction_flag(key, old, message, response, expected):
+    changes, pending = merge(message, response, draft={key: old})
+    assert changes[key] == expected
+    assert key not in pending
+
+
+def test_placeholder_is_not_a_replacement_for_withdrawn_description():
+    changes, pending = merge("Описание: не знаю.", {"description": {"quote": "не знаю"}},
+                             draft={"description": "гаснет экран"}, pending=("description",))
+    assert "description" not in changes
+    assert pending == {"description"}
+
+
+@pytest.mark.parametrize(("message", "quote"), [
+    ("Проверю устройство на выходных.", "Проверю устройство на выходных."),
+    ("Указал другую версию цвета.", "Устройство указано неверно."),
+])
+def test_withdrawal_requires_current_evidence_of_retraction(message, quote):
+    changes, pending = merge(message, {"withdrawals": {"device": quote}}, draft={"device": "Ноутбук Сфера"})
+    assert not changes and not pending
+
+
+def test_there_is_no_value_when_the_model_confirms_a_withdrawal():
+    message = "Указанная модель неверная. Устройство: планшет Samsung."
+    changes, pending = merge(message, {
+        "withdrawals": {"device": "Указанная модель неверная"},
+        "device": {"quote": "планшет Samsung", "value": "планшет Samsung"},
+    }, draft={"device": "Ноутбук Сфера"})
+    assert "device" not in changes and pending == {"device"}
+
+
+def test_explicit_new_contact_overrides_old_without_model_field():
+    changes, pending = merge("Для связи 9010000142.", draft={"phone": "+79010000141"})
+    assert changes == {"phone": "+79010000142"} and not pending
+
+
+def test_new_label_corrects_device_but_additional_symptoms_stay_additive():
+    changes, pending = merge("Устройство: Принтер Canon LBP6030. Ещё симптомы: мигает индикатор.", {
+        "description": {"quote": "мигает индикатор"},
+    }, draft={"device": "Принтер Epson", "description": "бумага застревает"})
+    assert changes == {"device": "Принтер Canon LBP6030", "description": "бумага застревает\nмигает индикатор"}
+    assert not pending
+
+
+def test_negated_request_and_old_contact_are_blocked_without_replacements():
+    changes, pending = merge(
+        "Больше не хочу ремонтировать. Не звоните по старому номеру.",
+        draft={"category": "repair", "phone": "+79010000141"},
+    )
+    assert not changes
+    assert pending == {"category", "phone"}

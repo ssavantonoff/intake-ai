@@ -239,7 +239,8 @@ async def test_live_qwen_shape_recovers_tv_and_saves_other_fields(
     assert response.status_code == 200 and response.json()["state"] == "collecting"
     assert "Какое устройство" not in response.json()["message"]
     with application.state.session_factory() as session:
-        assert session.scalar(select(Conversation)).draft_data == {
+        draft = session.scalar(select(Conversation)).draft_data
+        assert {k: v for k, v in draft.items() if not k.startswith("_")} == {
             "device": "телевизор", "description": "У меня сломался телевизор",
         }
 
@@ -347,7 +348,7 @@ async def test_missing_description_prompts_for_reported_symptoms(
     response = await send(client, csrf, FULL_MESSAGE)
 
     assert response.status_code == 200 and response.json()["ticket_id"] is None
-    assert response.json()["message"] == "Что произошло с устройством и как проявляется неисправность?"
+    assert "Что вы хотите сделать или узнать?" in response.json()["message"]
     with application.state.session_factory() as session:
         assert "description" not in session.scalar(select(Conversation)).draft_data
 
@@ -540,6 +541,9 @@ async def test_model_errors_keep_previous_history_and_never_create_ticket(
     assert (await send(client, csrf, "Ноутбук сломался")).status_code == 200
     before = (await client.get(HISTORY)).json()
 
+    with application.state.session_factory() as session:
+        previous_draft = session.scalar(select(Conversation)).draft_data
+
     response = await send(client, csrf, FULL_MESSAGE)
 
     assert response.status_code == code and "detail" in response.json()
@@ -547,7 +551,7 @@ async def test_model_errors_keep_previous_history_and_never_create_ticket(
         assert "Ollama отклонила запрос" in response.json()["detail"]
     assert (await client.get(HISTORY)).json() == before
     with application.state.session_factory() as session:
-        assert session.scalar(select(Conversation)).draft_data == {"device": "Ноутбук"}
+        assert session.scalar(select(Conversation)).draft_data == previous_draft
         assert session.scalar(select(func.count(Ticket.id))) == 0
 
 
@@ -674,13 +678,16 @@ async def test_db_failure_rolls_back_ticket_completion_and_messages(
             raise SQLAlchemyError("simulated write failure")
         return original(repository, conversation_id, data)
 
+    with application.state.session_factory() as session:
+        previous_draft = session.scalar(select(Conversation)).draft_data
+
     with monkeypatch.context() as patch:
         patch.setattr(ConversationRepository, "add_message", fail_assistant)
         assert (await send(client, token, FULL_MESSAGE)).status_code == 503
     assert (await client.get(HISTORY)).json() == before
     with application.state.session_factory() as session:
         assert session.scalar(select(func.count(Ticket.id))) == 0
-        assert session.scalar(select(Conversation)).draft_data == {"device": "Ноутбук Орбита"}
+        assert session.scalar(select(Conversation)).draft_data == previous_draft
 
     response = await send(client, token, FULL_MESSAGE)
     assert response.status_code == 200 and response.json()["state"] == "completed"
@@ -742,8 +749,98 @@ async def test_category_clarification_is_neutral_and_the_question_does_not_repea
     assert all(result.json()["ticket_id"] is None for result in (first, second, third))
     replies = [result.json()["message"] for result in (first, second, third)]
     assert len(set(replies)) == 3
-    assert "узнать условия" in replies[0] and replies[2].count("?") == 0
+    assert replies[0] == "Какой помощи вы ждёте от сервисного центра?" and replies[2].count("?") == 0
 
     final = await send(client, token, "Консультация.")
     assert final.json()["state"] == "completed"
     assert load_ticket(application, final.json()["ticket_id"]).category == "consultation"
+
+
+@pytest.mark.parametrize(("key", "withdrawal", "replacement", "expected"), [
+    ("customer_name", "Я не Андрей. Имя напишу позже.", "Меня зовут Виталий.", "Виталий"),
+    ("phone", "На +7 (900) 000-00-01 больше не звоните.", "Для связи 9000000121.", "+79000000121"),
+    ("device", "Указал не то устройство. Модель уточню.", "Устройство: Планшет Samsung Tab S9.",
+     "Планшет Samsung Tab S9"),
+    ("description", "Предыдущее описание ошибочное.", "Описание: через пять минут гаснет экран.",
+     "через пять минут гаснет экран"),
+    ("category", "Ремонт отменяю, ещё не решил, с чем обратиться.", "Во сколько обойдётся установка?",
+     "consultation"),
+])
+async def test_withdrawal_survives_omitted_model_field(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider, key, withdrawal, replacement, expected,
+) -> None:
+    token = await bootstrap(client)
+    initial = full_extraction()
+    if key == "phone":
+        initial.pop("customer_name")
+        start_text = FULL_MESSAGE.replace("Андрей, ", "")
+        final_contact = "Меня зовут Андрей."
+    else:
+        initial.pop("phone")
+        start_text = FULL_MESSAGE.replace(", +7 (900) 000-00-01", "")
+        final_contact = "Для связи 9000000001."
+    ai.responses.extend([
+        initial,
+        {"topic": "service"},
+        {"topic": "service"},
+        {"topic": "service"},
+    ])
+    assert (await send(client, token, start_text)).json()["ticket_id"] is None
+    assert (await send(client, token, withdrawal)).json()["ticket_id"] is None
+    assert (await send(client, token, final_contact)).json()["ticket_id"] is None
+    assert getattr(ai.calls[-1][2], key) is None
+    with application.state.session_factory() as session:
+        assert session.scalar(select(func.count(Ticket.id))) == 0
+    done = await send(client, token, replacement)
+    assert done.status_code == 200 and done.json()["state"] == "completed", done.json()
+    assert getattr(load_ticket(application, done.json()["ticket_id"]), key) == expected
+
+
+@pytest.mark.parametrize(("utterance", "intent"), [
+    ("Во сколько обойдётся установка второго накопителя?", "consultation"),
+    ("Хочу убрать пыль из корпуса и кулера.", "maintenance"),
+    ("После обновления экран тухнет.", None),
+])
+async def test_natural_requests_and_neutral_followup(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider, utterance, intent,
+) -> None:
+    token = await bootstrap(client)
+    message = f"Марина, 9000000150. Компьютер Север. {utterance}"
+    ai.responses.extend([
+        {"topic": "service", "customer_name": field("Марина"), "device": field("Компьютер Север"),
+         "category": field(intent or "repair", utterance)},
+        {"topic": "service", "description": {"quote": utterance}},
+    ])
+    first = await send(client, token, message)
+    assert first.status_code == 200 and first.json()["ticket_id"] is None
+    prompt = first.json()["message"].lower()
+    assert "что вы хотите сделать или узнать" in prompt
+    assert "неисправност" not in prompt and "поломк" not in prompt
+    if intent is None:
+        assert "какой помощи" in prompt
+    final = await send(client, token, utterance)
+    if intent is None:
+        assert final.json()["ticket_id"] is None
+    else:
+        ticket = load_ticket(application, final.json()["ticket_id"])
+        assert ticket.category == intent and ticket.description == utterance
+
+
+async def test_question_does_not_repeat_after_history_window_and_chat_recovers(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider,
+) -> None:
+    token = await bootstrap(client)
+    initial = full_extraction()
+    initial.pop("device")
+    ai.responses.extend([
+        initial, AIInvalidResponse(), *({"topic": "service"} for _ in range(10)),
+        {"topic": "service", "device": field("Диктофон Вектор")},
+    ])
+    first = await send(client, token, FULL_MESSAGE)
+    assert "Какое устройство" in first.json()["message"]
+    assert (await send(client, token, "Сейчас посмотрю.")).status_code == 502
+    replies = [(await send(client, token, "Пока затрудняюсь ответить.")).json()["message"] for _ in range(10)]
+    assert "Напишите тип и модель" in replies[0]
+    assert all("устройство" not in answer and "модель" not in answer for answer in replies[1:])
+    final = await send(client, token, "Диктофон Вектор.")
+    assert load_ticket(application, final.json()["ticket_id"]).device == "Диктофон Вектор"

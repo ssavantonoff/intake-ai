@@ -5,7 +5,7 @@ from collections.abc import Sequence
 import httpx
 
 from app.ai.prompt import A2_PROMPT, OUTPUT_RESERVE, SYSTEM_PROMPT, build_messages
-from app.ai.provider import AIInvalidResponse, AIRequestRejected, AITimeout, AIUnavailable, ChatTurn, Extraction
+from app.ai.provider import AIInvalidResponse, AIRequestRejected, AITimeout, AIUnavailable, ChatTurn, Extraction, WITHDRAWAL_FIELDS
 from app.config import Settings
 from app.schemas.ticket import TicketDraft
 
@@ -36,6 +36,19 @@ OLLAMA_GENERATION_SCHEMA = {
 }
 
 
+A2_GENERATION_SCHEMA = {
+    **OLLAMA_GENERATION_SCHEMA,
+    "properties": {
+        **OLLAMA_GENERATION_SCHEMA["properties"],
+        "withdrawals": {
+            "type": "object",
+            "properties": {field: {"type": "string"} for field in WITHDRAWAL_FIELDS},
+            "additionalProperties": False,
+        },
+    },
+}
+
+
 def build_chat_payload(
     settings: Settings, message: str, *, history: Sequence[ChatTurn], draft: TicketDraft,
     system_prompt: str = SYSTEM_PROMPT,
@@ -51,7 +64,7 @@ def build_chat_payload(
             "num_ctx": settings.ollama_num_ctx,
             "num_predict": OUTPUT_RESERVE,
         },
-        "format": OLLAMA_GENERATION_SCHEMA,
+        "format": A2_GENERATION_SCHEMA if system_prompt == A2_PROMPT else OLLAMA_GENERATION_SCHEMA,
     }
 
 

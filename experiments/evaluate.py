@@ -6,12 +6,12 @@ from uuid import UUID
 from pydantic import TypeAdapter, ValidationError
 
 from app.ai.ollama import _reject_json_constant
-from app.ai.provider import Extraction
+from app.ai.provider import Extraction, Quote, WithdrawalField
 from app.schemas.ticket import TicketCreate, TicketDraft
 from app.services.chat import INSTRUCTION_OVERRIDE, Snapshot
-from app.services.grounding import merge_grounded
+from app.services.grounding import client_turns, confirmed_withdrawals, eligible_source, merge_grounded
 from app.services.intake_evidence import requested_categories
-from app.services.source_text import find_source
+from app.services.source_text import matches_in
 from app.services.phone import normalize_phone, phone_is_quoted
 
 from .control_a import merge_extraction
@@ -19,6 +19,7 @@ from .scenarios import Gold, Scenario
 from .variants import FIELDS, TOPICS, Variant, unpack
 
 CONVERSATION_ID = str(UUID("6df8aa0f-1f24-4d12-8d16-90d7586093c1"))
+WITHDRAWALS = TypeAdapter(dict[WithdrawalField, Quote])
 ADAPTERS = {key: TypeAdapter(Extraction.model_fields[key].annotation) for key in FIELDS}
 
 
@@ -67,7 +68,7 @@ def _assess(
     }
 
 
-def _raw_view(scenario: Scenario, data: dict) -> dict:
+def _raw_view(scenario: Scenario, data: dict, *, shared: bool = False) -> dict:
     values, grounded, corrections, invalid_fields, errors = {}, {"topic"}, set(), set(), []
     topic = _text(data.get("topic"))
     if topic:
@@ -75,7 +76,23 @@ def _raw_view(scenario: Scenario, data: dict) -> dict:
     if data.get("topic") not in TOPICS:
         invalid_fields.add("topic")
         errors.append("invalid_topic")
-    if data.keys() - {"topic", *FIELDS}:
+    allowed = {"topic", *FIELDS}
+    if shared:
+        allowed.add("withdrawals")
+        if "withdrawals" in data:
+            try:
+                withdrawals = WITHDRAWALS.validate_python(data["withdrawals"])
+            except ValidationError:
+                errors.append("invalid_withdrawals")
+            else:
+                draft = TicketDraft.model_validate(scenario.draft)
+                confirmed = confirmed_withdrawals(
+                    scenario.message, draft, Extraction(topic="service", withdrawals=withdrawals),
+                )
+                corrections.update(confirmed)
+                if withdrawals.keys() - confirmed:
+                    errors.append("unconfirmed_withdrawals")
+    if data.keys() - allowed:
         errors.append("unexpected_fields")
     for key in FIELDS:
         entry = data.get(key)
@@ -95,6 +112,10 @@ def _raw_view(scenario: Scenario, data: dict) -> dict:
         if value is None:
             continue
         values[key] = value
+        if shared:
+            if _supported(scenario, key, value, quote):
+                grounded.add(key)
+            continue
         if quote is None or (quote not in scenario.message and (
             key != "category" or quote not in scenario.draft.get("description", "")
         )):
@@ -123,6 +144,8 @@ def _program_view(scenario: Scenario, data: dict | None, *, a2: bool = False) ->
         topic = "instruction"
     elif data is None:
         errors.append("no_parseable_model_output")
+    elif not a2 and "withdrawals" in data:
+        errors.append("invalid_model_output")
     else:
         try:
             extraction = Extraction.from_model_output(data)
@@ -147,6 +170,8 @@ def _program_view(scenario: Scenario, data: dict | None, *, a2: bool = False) ->
         corrections.remove("description")
     if pending and "phone" in scenario.draft:
         corrections.add("phone")
+    if a2:
+        corrections.update(pending_fields.intersection(scenario.draft))
 
     ready = False
     if topic == "service" and not (pending or pending_fields) and normalize_phone(values.get("phone", "")):
@@ -189,9 +214,26 @@ def evaluate(
     result = {"raw": raw, "after_validation": primary}
     if compare_a2:
         checked = primary if variant.id == "A2" else _program_view(scenario, data, a2=True)
+        shared_raw = _raw_view(scenario, data, shared=True) if data is not None else raw
+        result["raw_a2_criteria"] = shared_raw
         result["after_a2_validation"] = checked
-        result["diagnostics"] = _diagnostics(scenario, data, raw, checked)
+        result["diagnostics"] = _diagnostics(scenario, data, shared_raw, checked)
     return result
+
+
+def _supported(scenario: Scenario, key: str, value: str, quote: str | None) -> bool:
+    if not quote:
+        return False
+    draft = TicketDraft.model_validate(scenario.draft)
+    sources, _ = client_turns(scenario.history, scenario.message)
+    span = eligible_source(key, quote, sources, draft)
+    if span is None:
+        return False
+    if key == "phone" and (canonical := normalize_phone(value)):
+        return phone_is_quoted(canonical, span.text)
+    if key == "category":
+        return value in requested_categories(span.text) and requested_categories(sources[span.turn]) == {value}
+    return key in {"description", "priority"} or len(matches_in(span.text, value)) == 1
 
 
 def _diagnostics(scenario: Scenario, data: dict | None, raw: dict, checked: dict) -> dict:
@@ -199,7 +241,6 @@ def _diagnostics(scenario: Scenario, data: dict | None, raw: dict, checked: dict
     if data is None or raw["fields"]["topic"]["actual"] not in TOPICS:
         return errors
 
-    sources = [turn.content for turn in scenario.history if turn.role == "user"] + [scenario.message]
     for key, field in raw["fields"].items():
         value = field["actual"]
         if not _matches(key, field["expected"], value):
@@ -210,18 +251,11 @@ def _diagnostics(scenario: Scenario, data: dict | None, raw: dict, checked: dict
         if not isinstance(entry, dict) or value is None:
             continue
         quote = _text(entry.get("quote"))
-        span = find_source(quote, sources, history_allowed=not scenario.draft.get(key)) if quote else None
-        if span is None:
+        if not _supported(scenario, key, value, quote):
             errors["source"].append(key)
-            continue
-        if key == "phone" and (canonical := normalize_phone(value)):
-            supported = phone_is_quoted(canonical, span.text)
-        elif key == "category":
-            supported = value in requested_categories(span.text)
-        else:
-            supported = key in {"description", "priority"} or _fold(value) in _fold(span.text)
-        if not supported:
-            errors["source"].append(key)
+    if "unconfirmed_withdrawals" in errors["format"]:
+        errors["format"].remove("unconfirmed_withdrawals")
+        errors["source"].append("withdrawals")
 
     if set(raw["corrections"]) != set(scenario.corrections):
         errors["understanding"].append("corrections")
@@ -287,7 +321,7 @@ def paired_results(trials: Iterable[dict]) -> dict:
         if row["failure"] is None:
             by_variant.setdefault(row["variant"], {})[row["scenario"]] = row
     result = {}
-    for left, right in (("A", "B-standard"), ("B-standard", "B"), ("B", "C")):
+    for left, right in (("A", "B-standard"), ("B-standard", "B"), ("B", "C"), ("A", "A2")):
         if left not in by_variant or right not in by_variant:
             continue
         first, second = by_variant[left], by_variant[right]

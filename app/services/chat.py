@@ -17,11 +17,13 @@ from app.repositories.tickets import TicketRepository
 from app.schemas.chat import ChatHistory, ChatMessageRead, ChatReply, MessageCreate
 from app.schemas.ticket import TicketCreate, TicketDraft
 from app.security import generate_token, hash_session_token
-from app.services.contact import read_contact
-from app.services.grounding import OFF_TOPIC, REQUIRED, correction_fields, merge_grounded, next_questions
+from app.services.grounding import (
+    OFF_TOPIC, REQUIRED, asked_questions, correction_fields, merge_grounded, next_questions,
+)
 from app.services.phone import normalize_phone
 
 PENDING_KEY = "_pending_fields"
+ASKED_KEY = "_asked_questions"
 CONFLICT = "Диалог изменился в другом запросе. Обновите историю и попробуйте снова."
 INSTRUCTION_OVERRIDE = re.compile(
     r"(?:игнорируй(?:те)?|забудь(?:те)?|отмени(?:те)?)\s+"
@@ -50,6 +52,7 @@ class Snapshot:
     draft: TicketDraft
     history: tuple[ChatTurn, ...]
     pending: frozenset[str] = frozenset()
+    asked: frozenset[str] = frozenset()
 
     @property
     def pending_fields(self) -> frozenset[str]:
@@ -143,6 +146,7 @@ class ChatService:
                 phone_needs_correction=client.phone_needs_correction,
                 draft=TicketDraft.model_validate(conversation.draft_data),
                 pending=frozenset(conversation.draft_data.get(PENDING_KEY, ())) & set(REQUIRED),
+                asked=frozenset(conversation.draft_data.get(ASKED_KEY, ())),
                 history=tuple(
                     ChatTurn(item.role, item.content)
                     for item in conversations.recent_messages(conversation.id, 12)
@@ -160,10 +164,7 @@ class ChatService:
 
     @staticmethod
     def _unverified_withdrawals(snapshot: Snapshot, message: str) -> frozenset[str]:
-        pending = snapshot.pending_fields | correction_fields(message, snapshot.draft)
-        if read_contact(message, previous=snapshot.draft.phone).correction:
-            pending |= {"phone"}
-        return pending
+        return snapshot.pending_fields | correction_fields(message, snapshot.draft)
 
     @staticmethod
     def _advance(session: Session, snapshot: Snapshot, pending: frozenset[str]) -> bool:
@@ -177,9 +178,15 @@ class ChatService:
     @staticmethod
     def _update_draft(
         session: Session, snapshot: Snapshot, changes: dict[str, str], pending: frozenset[str],
+        reply: str = "",
     ) -> None:
         ordinary_pending = pending - {"phone"}
-        metadata = {PENDING_KEY: sorted(ordinary_pending)} if ordinary_pending != snapshot.pending else None
+        metadata = {}
+        if ordinary_pending != snapshot.pending:
+            metadata[PENDING_KEY] = sorted(ordinary_pending)
+        asked = snapshot.asked | asked_questions(reply)
+        if asked != snapshot.asked:
+            metadata[ASKED_KEY] = sorted(asked)
         if changes or metadata:
             ConversationRepository(session).update_draft(
                 snapshot.conversation_id, TicketDraft.model_validate(changes), metadata=metadata,
@@ -190,7 +197,7 @@ class ChatService:
         changes = {}
         if extraction.topic == "service":
             changes, pending = merge_grounded(snapshot.draft, snapshot.history, pending, message, extraction)
-        elif extraction.topic == "off_topic":
+        elif not INSTRUCTION_OVERRIDE.search(message):
             # A mistaken topic classification cannot re-enable a clearly withdrawn value.
             pending = self._unverified_withdrawals(snapshot, message)
         draft = snapshot.draft.model_copy(update=changes)
@@ -199,9 +206,10 @@ class ChatService:
             if not self._advance(session, snapshot, pending):
                 raise ChatConflict(CONFLICT)
             conversations = ConversationRepository(session)
-            self._update_draft(session, snapshot, changes, pending)
             conversations.add_message(snapshot.conversation_id, MessageCreate(role=MessageRole.USER, content=message))
-            reply = self._reply(session, snapshot, extraction.topic, draft, pending)
+            reply_topic = "service" if pending - snapshot.pending_fields else extraction.topic
+            reply = self._reply(session, snapshot, reply_topic, draft, pending)
+            self._update_draft(session, snapshot, changes, pending, reply.message)
             conversations.add_message(
                 snapshot.conversation_id, MessageCreate(role=MessageRole.ASSISTANT, content=reply.message)
             )
@@ -220,7 +228,7 @@ class ChatService:
         ]
         if missing:
             missing.sort(key=lambda field: (field != "phone" or field not in pending, field not in pending))
-            question = next_questions(missing, snapshot.history)
+            question = next_questions(missing, snapshot.history, snapshot.asked)
             return ChatReply(message=question, state=ConversationState.COLLECTING)
 
         data = TicketCreate.model_validate({

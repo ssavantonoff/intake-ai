@@ -5,7 +5,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from app.ai.ollama import OLLAMA_GENERATION_SCHEMA, OllamaProvider
+from app.ai.ollama import A2_GENERATION_SCHEMA, OLLAMA_GENERATION_SCHEMA, OllamaProvider
 from app.ai.prompt import A2_PROMPT, MESSAGE_OVERHEAD, OUTPUT_RESERVE, SYSTEM_PROMPT, build_messages
 from app.ai.provider import AIInvalidResponse, AIRequestRejected, AITimeout, AIUnavailable, ChatTurn, Extraction
 from app.config import Settings
@@ -30,7 +30,7 @@ async def test_ollama_sends_local_structured_chat_request(test_settings: Setting
         assert body["model"] == "qwen3.5:9b-q4_K_M"
         assert body["think"] is False and body["stream"] is False
         assert body["options"] == {"temperature": 0, "num_ctx": 4096, "num_predict": OUTPUT_RESERVE}
-        assert body["format"] == OLLAMA_GENERATION_SCHEMA
+        assert body["format"] == A2_GENERATION_SCHEMA
         assert "tools" not in body
         assert body["messages"][0] == {"role": "system", "content": A2_PROMPT}
         assert "Copy customer_name and device verbatim into value" in SYSTEM_PROMPT
@@ -69,12 +69,21 @@ def test_prompt_example_has_exact_evidence_for_damage_and_symptom() -> None:
 
 
 def test_generation_schema_has_plain_types_and_covers_extraction_fields() -> None:
-    schema = OLLAMA_GENERATION_SCHEMA
+    schema = A2_GENERATION_SCHEMA
     serialized = json.dumps(schema)
     for unsupported in ("$defs", "$ref", "anyOf", "minLength", "maxLength", "default"):
         assert f'"{unsupported}"' not in serialized
     assert set(schema["properties"]) == set(Extraction.model_fields)
     assert schema["required"] == ["topic"]
+    assert schema["properties"]["withdrawals"] == {
+        "type": "object", "additionalProperties": False,
+        "properties": {
+            name: {"type": "string"} for name in ("customer_name", "phone", "device", "description", "category")
+        },
+    }
+    assert OLLAMA_GENERATION_SCHEMA["properties"] == {
+        field: shape for field, shape in schema["properties"].items() if field != "withdrawals"
+    }
     assert set(schema["properties"]["description"]["properties"]) == {"quote", "correction"}
     for field in ("customer_name", "phone", "device", "category", "priority"):
         assert set(schema["properties"][field]["properties"]) == {"quote", "correction", "value"}
@@ -173,7 +182,7 @@ async def test_ollama_retries_only_rejected_format_with_plain_json(test_settings
         )
 
     assert len(requests) == 2
-    assert requests[0]["format"] == OLLAMA_GENERATION_SCHEMA
+    assert requests[0]["format"] == A2_GENERATION_SCHEMA
     assert requests[1] == {**requests[0], "format": "json"}
     assert result.device is not None and result.device.value == "айфон 13"
 
@@ -199,7 +208,7 @@ async def test_ollama_validates_fallback_response(content: str, test_settings: S
 
 
 @pytest.mark.parametrize(("rejects_schema", "expected_formats"), [
-    (False, [OLLAMA_GENERATION_SCHEMA]), (True, [OLLAMA_GENERATION_SCHEMA, "json"]),
+    (False, [A2_GENERATION_SCHEMA]), (True, [A2_GENERATION_SCHEMA, "json"]),
 ])
 @pytest.mark.anyio
 async def test_request_rejection_remains_distinct_from_unavailability(
@@ -309,3 +318,11 @@ def test_phone_normalizes_requested_formats(phone: str) -> None:
 ])
 def test_phone_rejects_invalid_shapes(phone: str) -> None:
     assert normalize_phone(phone) is None
+
+
+def test_a2_withdrawal_example_is_valid_without_a_replacement():
+    example = A2_PROMPT.split("-> ", 1)[1].split(". Never", 1)[0]
+    result = Extraction.model_validate_json(example)
+    assert result.topic == "service"
+    assert result.phone is None
+    assert result.withdrawals == {"phone": "Старый номер телефона больше не используйте"}

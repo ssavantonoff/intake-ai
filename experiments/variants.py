@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 
-from app.ai.ollama import build_chat_payload
+from app.ai.ollama import A2_GENERATION_SCHEMA, build_chat_payload
 from app.ai.prompt import A2_PROMPT, MESSAGE_OVERHEAD, OUTPUT_RESERVE
 from app.config import Settings
 from app.schemas.ticket import TicketDraft
@@ -92,7 +92,9 @@ def build_payload(settings: Settings, scenario: Scenario, variant: Variant) -> d
         raise ValueError(f"Сценарий {scenario.id} обрезается в контрольном режиме")
     if variant.system is not None:
         payload["messages"] = [{"role": "system", "content": variant.system}, *source[1:]]
-    if variant.compact:
+    if variant.id == "A2":
+        payload["format"] = A2_GENERATION_SCHEMA
+    elif variant.compact:
         payload["format"] = COMPACT_SCHEMA
     size = sum(len(item["content"].encode()) + MESSAGE_OVERHEAD for item in payload["messages"])
     if size + OUTPUT_RESERVE + 64 > settings.ollama_num_ctx:
