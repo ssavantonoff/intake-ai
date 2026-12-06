@@ -7,7 +7,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.ai.provider import AIInvalidResponse, AIRequestRejected, AITimeout, AIUnavailable
 from app.schemas.chat import (
-    ChatConfirmRequest, ChatDraftPreview, ChatDraftUpdate, ChatHistory, ChatMessageRequest, ChatReply,
+    ChatDraftPreview, ChatDraftUpdate, ChatHistory, ChatMessageRequest, ChatReply, ChatRevisionRequest,
 )
 from app.services.chat import ChatConflict, ChatDraftInvalid, ChatForbidden, ChatService
 
@@ -95,13 +95,26 @@ def chat_draft(
 
 @router.post("/confirm")
 def chat_confirm(
-    data: ChatConfirmRequest, request: Request, response: Response, csrf_token: CsrfHeader = None,
+    data: ChatRevisionRequest, request: Request, response: Response, csrf_token: CsrfHeader = None,
 ) -> ChatReply:
     with _http_errors():
         _require_same_origin(request)
         reply = _service(request).confirm(request.cookies.get(CHAT_COOKIE), csrf_token, data.revision)
     response.headers["Cache-Control"] = "no-store"
     return reply
+
+
+@router.post("/cancel")
+def chat_cancel(
+    data: ChatRevisionRequest, request: Request, response: Response, csrf_token: CsrfHeader = None,
+) -> ChatDraftPreview:
+    with _http_errors():
+        _require_same_origin(request)
+        preview = _service(request).cancel_processing(
+            request.cookies.get(CHAT_COOKIE), csrf_token, data.revision,
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return preview
 
 
 @router.post("/reset")

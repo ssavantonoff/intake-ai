@@ -26,6 +26,7 @@ SEND = "/api/chat/message"
 RESET = "/api/chat/reset"
 DRAFT = "/api/chat/draft"
 CONFIRM = "/api/chat/confirm"
+CANCEL = "/api/chat/cancel"
 FULL_MESSAGE = "Андрей, +7 (900) 000-00-01. Ноутбук Орбита треснул после падения. Нужен ремонт."
 
 
@@ -76,6 +77,10 @@ async def send(client: AsyncClient, token: str, message: str):
 
 async def confirm(client: AsyncClient, token: str, revision: int):
     return await client.post(CONFIRM, headers={CSRF_HEADER: token}, json={"revision": revision})
+
+
+async def cancel_processing(client: AsyncClient, token: str, revision: int):
+    return await client.post(CANCEL, headers={CSRF_HEADER: token}, json={"revision": revision})
 
 
 async def confirm_preview(client: AsyncClient, token: str, response: Response):
@@ -1059,3 +1064,108 @@ async def test_cleared_required_field_stays_missing_after_chat_continues(client:
     follow_up = (await send(client, token, "Пока устройство уточняю.")).json()["draft"]
     assert follow_up["missing_fields"] == ["device"]
     assert (await confirm(client, token, follow_up["revision"])).status_code == 422
+
+
+async def test_cancel_recovers_interrupted_processing_after_app_restart(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider, test_settings: Settings,
+) -> None:
+    token = await bootstrap(client)
+    ai.responses.append(full_extraction())
+    previous = (await send(client, token, FULL_MESSAGE)).json()["draft"]
+    before = (await client.get(HISTORY)).json()["messages"]
+    provider = PausedProvider(expected=1)
+    application.state.ai_provider = provider
+    async with asyncio.timeout(5):
+        async with asyncio.TaskGroup() as tasks:
+            # Stop the request after reserving the revision and before the model answers.
+            request = tasks.create_task(send(client, token, "Указал модель неверно. Старый телефон не используйте."))
+            await provider.started.wait()
+            request.cancel()
+    assert request.cancelled()
+
+    restarted = create_app(test_settings)
+    async with restarted.router.lifespan_context(restarted):
+        async with AsyncClient(
+            transport=ASGITransport(app=restarted), base_url="http://testserver",
+            cookies={CHAT_COOKIE: client.cookies[CHAT_COOKIE]},
+        ) as recovered:
+            history = (await recovered.get(HISTORY)).json()
+            processing = history["draft"]
+            assert history["messages"] == before
+            assert processing["processing"] and processing["missing_fields"] == ["device", "phone"]
+            assert processing["fields"] == {**previous["fields"], "phone": None, "device": None}
+            assert (await cancel_processing(recovered, token, previous["revision"])).status_code == 409
+
+            cancelled = await cancel_processing(recovered, token, processing["revision"])
+            assert cancelled.status_code == 200 and cancelled.headers["cache-control"] == "no-store"
+            draft = cancelled.json()
+            assert draft == {**processing, "revision": processing["revision"] + 1, "processing": False}
+            history = (await recovered.get(HISTORY)).json()
+            assert history["draft"] == draft and history["messages"] == before
+            assert (await confirm(recovered, token, draft["revision"])).status_code == 422
+            with restarted.state.session_factory() as session:
+                stored = session.scalar(select(Conversation)).draft_data
+                assert stored["_pending_fields"] == ["device"] and "_processing_message" not in stored
+                assert session.scalar(select(ClientChatSession)).phone_needs_correction
+                assert stored["phone"] == previous["fields"]["phone"] and stored["device"] == previous["fields"]["device"]
+
+            edited = await edit(recovered, token, draft["revision"], {"phone": "9000000211", "device": "Принтер Линия"})
+            assert edited.status_code == 200 and edited.json()["missing_fields"] == []
+            done = await confirm(recovered, token, edited.json()["revision"])
+            assert done.status_code == 200
+            ticket = load_ticket(restarted, done.json()["ticket_id"])
+            assert ticket.phone == "+79000000211" and ticket.device == "Принтер Линия"
+            assert ticket.customer_name == previous["fields"]["customer_name"]
+
+
+async def test_cancel_rejects_late_reply_and_stale_mutations(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider,
+) -> None:
+    token = await bootstrap(client)
+    ai.responses.append(full_extraction())
+    await send(client, token, FULL_MESSAGE)
+    before = (await client.get(HISTORY)).json()["messages"]
+
+    async with asyncio.timeout(5):
+        async with asyncio.TaskGroup() as tasks:
+            first_model = PausedProvider(expected=1)
+            application.state.ai_provider = first_model
+            late = tasks.create_task(send(client, token, FULL_MESSAGE))
+            await first_model.started.wait()
+            first_revision = (await client.get(HISTORY)).json()["draft"]["revision"]
+            assert (await cancel_processing(client, token, first_revision)).status_code == 200
+
+            second_model = PausedProvider(expected=1)
+            application.state.ai_provider = second_model
+            newer = tasks.create_task(send(client, token, FULL_MESSAGE))
+            await second_model.started.wait()
+            second_draft = (await client.get(HISTORY)).json()["draft"]
+            assert second_draft["processing"]
+            assert (await cancel_processing(client, token, first_revision)).status_code == 409
+            assert (await client.get(HISTORY)).json()["draft"] == second_draft
+            assert (await cancel_processing(client, token, second_draft["revision"])).status_code == 200
+
+            draft = (await client.get(HISTORY)).json()["draft"]
+            edited = await edit(client, token, draft["revision"], {"description": "Уточнить стоимость ремонта"})
+            assert edited.status_code == 200
+            assert (await edit(client, token, second_draft["revision"], {"device": "Чужое устройство"})).status_code == 409
+            assert (await confirm(client, token, second_draft["revision"])).status_code == 409
+            first_model.release.set()
+            second_model.release.set()
+
+    assert late.result().status_code == newer.result().status_code == 409
+    final = (await client.get(HISTORY)).json()
+    assert final["draft"] == edited.json() and final["messages"] == before and final["ticket_id"] is None
+
+
+async def test_cancel_requires_origin_csrf_and_active_processing(client: AsyncClient) -> None:
+    token = await bootstrap(client)
+    draft = (await client.get(HISTORY)).json()["draft"]
+    payload = {"revision": draft["revision"]}
+    assert (await client.post(CANCEL, json=payload)).status_code == 403
+    assert (await client.post(
+        CANCEL, json=payload, headers={CSRF_HEADER: token, "Origin": "https://elsewhere.test"},
+    )).status_code == 403
+    assert (await client.post(CANCEL, json={"revision": "0"}, headers={CSRF_HEADER: token})).status_code == 422
+    assert (await cancel_processing(client, token, draft["revision"])).status_code == 409
+    assert (await client.get(HISTORY)).json()["draft"] == draft

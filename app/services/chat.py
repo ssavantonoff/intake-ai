@@ -200,6 +200,19 @@ class ChatService:
             if self._advance(session, snapshot, snapshot.pending_fields):
                 self._update_draft(session, snapshot, {}, snapshot.pending_fields)
 
+    def cancel_processing(self, token: str | None, csrf_token: str | None, revision: int) -> ChatDraftPreview:
+        with self.sessions.begin() as session:
+            client = self._authorize(session, token, csrf_token)
+            conversation = ConversationRepository(session).get_by_id(client.conversation_id)
+            snapshot = _snapshot(client, conversation)
+            if revision != snapshot.revision or not snapshot.processing:
+                raise ChatConflict(CONFLICT)
+            # Advance the revision before clearing the flag so an in-flight reply cannot commit.
+            if not self._advance(session, snapshot, snapshot.pending_fields):
+                raise ChatConflict(CONFLICT)
+            self._update_draft(session, snapshot, {}, snapshot.pending_fields)
+            return _draft_preview(snapshot.draft, snapshot.pending_fields, revision + 1)
+
     def edit_draft(
         self, token: str | None, csrf_token: str | None, revision: int, fields: EditableDraft,
     ) -> ChatDraftPreview:

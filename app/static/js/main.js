@@ -51,6 +51,7 @@ function bindIntakeChat(chat) {
     const input = form.elements.message;
     const send = form.querySelector('button[type="submit"]');
     const reset = form.querySelector('[data-chat-reset]');
+    const cancel = form.querySelector('[data-chat-cancel]');
     const historyList = chat.querySelector('[data-history-list]');
     const status = chat.querySelector('[data-chat-status]');
     const error = chat.querySelector('[data-chat-error]');
@@ -63,6 +64,8 @@ function bindIntakeChat(chat) {
     let csrfToken = '';
     let completed = false;
     let pending = false;
+    let cancelling = false;
+    let activeMessage = null;
 
     function appendMessage(role, text) {
         const entry = document.createElement('li');
@@ -84,14 +87,17 @@ function bindIntakeChat(chat) {
 
     function updateControls() {
         const dirty = Object.keys(editedFields()).length > 0;
-        input.disabled = send.disabled = !csrfToken || completed || pending || dirty;
-        reset.disabled = !csrfToken || pending;
-        draftFields.disabled = !draft || pending || draft.processing;
-        saveDraft.disabled = !dirty || pending || draft?.processing;
-        confirmDraft.disabled = !draft || dirty || pending || draft.processing || draft.missing_fields.length > 0;
+        const busy = pending || cancelling;
+        input.disabled = send.disabled = !csrfToken || completed || busy || dirty;
+        reset.disabled = !csrfToken || busy;
+        cancel.hidden = completed || !(activeMessage || draft?.processing);
+        cancel.disabled = cancel.hidden || !csrfToken || cancelling || (pending && !activeMessage);
+        draftFields.disabled = !draft || busy || draft.processing;
+        saveDraft.disabled = !dirty || busy || draft?.processing;
+        confirmDraft.disabled = !draft || dirty || busy || draft.processing || draft.missing_fields.length > 0;
         if (draft) {
             if (dirty) draftStatus.textContent = 'Сохраните правки перед подтверждением или отправкой сообщения.';
-            else if (draft.processing) draftStatus.textContent = 'Чат обрабатывает сообщение. Обновите страницу, чтобы увидеть результат.';
+            else if (draft.processing) draftStatus.textContent = 'Можно отменить обработку и заполнить заявку вручную.';
             else if (draft.missing_fields.length) draftStatus.textContent = 'Заполните все поля, кроме срочности.';
             else draftStatus.textContent = 'Проверьте данные и подтвердите заявку.';
         }
@@ -128,7 +134,7 @@ function bindIntakeChat(chat) {
     }
 
     async function perform(task, label) {
-        if (pending) return;
+        if (pending || cancelling) return;
         pending = true;
         error.textContent = '';
         status.textContent = label;
@@ -146,13 +152,15 @@ function bindIntakeChat(chat) {
         }
     }
 
-    async function loadHistory() {
-        renderHistory(await readResponse(await fetch(chat.dataset.history)));
+    async function loadHistory(signal) {
+        const data = await readResponse(await fetch(chat.dataset.history, { signal }));
+        if (!signal?.aborted) renderHistory(data);
     }
 
-    async function sendJSON(endpoint, method, data) {
+    async function sendJSON(endpoint, method, data, signal) {
         return fetch(endpoint, {
             method,
+            signal,
             headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
             body: JSON.stringify(data),
         });
@@ -167,16 +175,52 @@ function bindIntakeChat(chat) {
         event.preventDefault();
         const message = input.value.trim();
         if (!message || !csrfToken || completed || send.disabled) return;
+        const controller = new AbortController();
+        const signal = controller.signal;
+        // The server advances the current revision when it starts processing a message.
+        activeMessage = { controller, revision: draft.revision + 1 };
         void perform(async () => {
-            const response = await sendJSON(chat.dataset.message, 'POST', { message });
-            // A failed extraction may have invalidated a field or changed the draft version.
-            if (!response.ok && response.status !== 422) await loadHistory();
-            const result = await readResponse(response);
-            appendMessage('user', message);
-            appendMessage('assistant', result.message);
-            input.value = '';
-            renderDraft(result.draft);
+            try {
+                const response = await sendJSON(chat.dataset.message, 'POST', { message }, signal);
+                // Failed extraction can invalidate a field and change the draft version.
+                if (!response.ok && response.status !== 422) await loadHistory(signal);
+                const result = await readResponse(response);
+                if (signal.aborted) return;
+                if (draft && result.draft.revision > draft.revision) {
+                    appendMessage('user', message);
+                    appendMessage('assistant', result.message);
+                    renderDraft(result.draft);
+                }
+                input.value = '';
+            } catch (problem) {
+                if (!signal.aborted) throw problem;
+            } finally {
+                activeMessage = null;
+            }
         }, 'Ожидаем ответ…');
+    });
+
+    cancel.addEventListener('click', async () => {
+        if (cancel.disabled) return;
+        const request = activeMessage;
+        const revision = draft?.processing ? draft.revision : request?.revision;
+        if (revision === undefined) return;
+        cancelling = true;
+        error.textContent = '';
+        updateControls();
+        try {
+            const response = await sendJSON(chat.dataset.cancel, 'POST', { revision });
+            const preview = await readMutation(response);
+            request?.controller.abort();
+            renderDraft(preview);
+        } catch (problem) {
+            error.textContent = problem instanceof TypeError
+                ? 'Не удалось связаться с сервером.'
+                : problem.message;
+        } finally {
+            cancelling = false;
+            updateControls();
+        }
     });
 
     draftForm.addEventListener('input', updateControls);

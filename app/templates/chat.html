@@ -10,6 +10,7 @@
              data-message="{{ url_for('chat_message') }}"
              data-draft="{{ url_for('chat_draft') }}"
              data-confirm="{{ url_for('chat_confirm') }}"
+             data-cancel="{{ url_for('chat_cancel') }}"
              data-reset="{{ url_for('chat_reset') }}">
         <ul class="chat-history" data-history-list aria-label="Переписка" aria-live="polite"></ul>
         <p data-chat-status role="status"></p>
@@ -18,6 +19,7 @@
             <label for="chat-message">Сообщение</label>
             <textarea id="chat-message" name="message" rows="3" maxlength="4000" required disabled></textarea>
             <button type="submit" disabled>Отправить</button>
+            <button type="button" data-chat-cancel hidden disabled>Отменить обработку</button>
             <button type="button" data-chat-reset disabled>Новый диалог</button>
         </form>
         <form data-draft-form aria-labelledby="draft-title">

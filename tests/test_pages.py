@@ -40,3 +40,9 @@ async def test_chat_page_offers_all_editable_fields_and_explicit_confirmation(cl
     assert "Сохранить правки" in html
     for field in ("customer_name", "phone", "device", "description", "category", "priority"):
         assert f'name="{field}"' in html
+
+
+async def test_chat_page_offers_cancel_processing_action(client: AsyncClient) -> None:
+    html = (await client.get("/")).text
+    assert "/api/chat/cancel" in html
+    assert 'type="button" data-chat-cancel hidden disabled>Отменить обработку' in html

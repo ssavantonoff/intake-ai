@@ -52,7 +52,7 @@ class ChatDraftPreview(BaseModel):
     processing: bool = False
 
 
-class ChatConfirmRequest(BaseModel):
+class ChatRevisionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     revision: Annotated[int, Field(strict=True, ge=0)]
@@ -62,7 +62,7 @@ class EditableDraft(TicketDraft):
     model_config = ConfigDict(extra="forbid")
 
 
-class ChatDraftUpdate(ChatConfirmRequest):
+class ChatDraftUpdate(ChatRevisionRequest):
     fields: EditableDraft
 
 
