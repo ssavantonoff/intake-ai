@@ -246,3 +246,15 @@ __marimo__/
 *.sublime-workspace
 *.swp
 logs/
+*.tmp
+
+# Файлы локальной модели и результаты запусков эксперимента
+.ollama/
+*.gguf
+*.safetensors
+/experiments/reports/
+
+# Локальные ключи и сертификаты
+*.key
+*.pem
+*.p12

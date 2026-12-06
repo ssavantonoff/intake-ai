@@ -28,6 +28,15 @@ async def test_dashboard_redirects_to_login(client: AsyncClient) -> None:
     assert response.headers["location"] == "/login"
 
 
+async def test_staff_login_is_separate_from_client_chat(client: AsyncClient) -> None:
+    chat = await client.get("/")
+    assert not re.search(r'href="[^"]*/login(?:[?#][^"]*)?"', chat.text)
+    assert "Вход сотрудника" not in chat.text
+
+    login = await client.get("/login")
+    assert login.status_code == 200 and 'id="login-form"' in login.text
+
+
 @pytest.mark.parametrize("path", ["/static/css/main.css", "/static/js/main.js"])
 async def test_static_file_is_available(client: AsyncClient, path: str) -> None:
     response = await client.get(path)

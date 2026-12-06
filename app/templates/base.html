@@ -16,9 +16,7 @@
                 <span><strong>{{ request.app.state.settings.app_name }}</strong><small>Сервисный центр</small></span>
             </a>
             {% block nav_title %}{% endblock %}
-            {% block nav_action %}
-            <a class="button button-quiet" href="{{ url_for('login') }}">Вход сотрудника</a>
-            {% endblock %}
+            {% block nav_action %}{% endblock %}
         </nav>
     </header>
     <main class="site-main">
