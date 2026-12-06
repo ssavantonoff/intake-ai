@@ -1,14 +1,169 @@
 {% extends "base.html" %}
 
 {% block title %}Панель сотрудника{% endblock %}
+{% block page_class %}staff-page{% endblock %}
+{% block page_assets %}
+    <link rel="stylesheet" href="{{ url_for('static', path='/css/dashboard.css') }}">
+    <script defer src="{{ url_for('static', path='/js/dashboard.js') }}"></script>
+{% endblock %}
+
+{% block nav_title %}
+    <h1 class="staff-title" id="staff-title">Панель сотрудника</h1>
+{% endblock %}
+
+{% block nav_action %}
+    <div class="staff-account">
+        <div class="staff-identity">
+            <span class="staff-avatar" aria-hidden="true">{{ (username or 'С')[0] | upper }}</span>
+            <span class="staff-name">{{ username or 'Сотрудник' }}</span>
+        </div>
+        <form id="logout-form" method="post"
+              data-endpoint="{{ url_for('logout_api') }}"
+              data-redirect="{{ url_for('login') }}"
+              data-csrf-token="{{ csrf_token }}">
+            <button type="submit" class="button button-quiet">Выйти</button>
+            <p class="notice notice-error staff-logout-error" role="alert" data-error></p>
+        </form>
+    </div>
+{% endblock %}
 
 {% block content %}
-    <h1>Панель сотрудника</h1>
-    <form id="logout-form" method="post"
-          data-endpoint="{{ url_for('logout_api') }}"
-          data-redirect="{{ url_for('login') }}"
-          data-csrf-token="{{ csrf_token }}">
-        <button type="submit">Выйти</button>
-        <p role="alert" data-error></p>
-    </form>
+    <div class="staff-workspace" id="staff-workspace"
+         data-tickets-url="{{ url_for('list_tickets') }}"
+         data-summary-url="{{ url_for('ticket_summary') }}"
+         data-detail-url="{{ url_for('read_ticket', ticket_id='ticket-id') }}"
+         data-status-url="{{ url_for('change_ticket_status', ticket_id='ticket-id') }}"
+         data-login-url="{{ url_for('login') }}"
+         data-labels='{{ ticket_labels | tojson }}'
+         data-transitions='{{ status_transitions | tojson }}'>
+        <div class="staff-list">
+            <section aria-label="Сводка заявок" data-summary aria-busy="true">
+                <dl class="staff-summary">
+                    {% for status, label in [('new', 'Новые'), ('in_progress', 'В работе'), ('completed', 'Завершённые'), ('cancelled', 'Отменённые')] %}
+                        <div class="staff-count surface">
+                            <dt><span class="staff-dot" data-status="{{ status }}" aria-hidden="true"></span>{{ label }}</dt>
+                            <dd data-count="{{ status }}">—</dd>
+                        </div>
+                    {% endfor %}
+                </dl>
+                <div class="staff-feedback" data-summary-feedback hidden>
+                    <p class="notice notice-error" role="alert" data-summary-error></p>
+                    <button class="button button-secondary" type="button" data-summary-retry>Повторить загрузку сводки</button>
+                </div>
+            </section>
+
+            <section class="staff-tickets" aria-labelledby="staff-tickets-title">
+                <form class="staff-filters surface" aria-label="Поиск и фильтры" data-ticket-filters>
+                    <div class="field staff-search">
+                        <label for="ticket-search">Поиск по заявкам</label>
+                        <input id="ticket-search" type="search" name="search" autocomplete="off"
+                               placeholder="Имя, телефон или устройство">
+                    </div>
+                    <div class="staff-filter-row">
+                        {% for name, label in [('status', 'Статус'), ('category', 'Категория'), ('priority', 'Срочность')] %}
+                            <div class="field">
+                                <label for="filter-{{ name }}">{{ label }}</label>
+                                <span class="select-wrap">
+                                    <select id="filter-{{ name }}" name="{{ name }}">
+                                        <option value="">Все</option>
+                                        {% for value, text in ticket_labels[name].items() %}
+                                            <option value="{{ value }}">{{ text }}</option>
+                                        {% endfor %}
+                                    </select>
+                                </span>
+                            </div>
+                        {% endfor %}
+                        <button class="button button-quiet" type="reset">Сбросить</button>
+                    </div>
+                </form>
+
+                <div class="staff-results surface" data-results aria-busy="true">
+                    <div class="staff-results-heading">
+                        <h2 id="staff-tickets-title" tabindex="-1">Заявки</h2>
+                        <p class="staff-caption" data-list-state role="status">Загружаем заявки…</p>
+                    </div>
+                    <div class="staff-table-wrap" data-table hidden>
+                        <table class="staff-table" role="table" aria-labelledby="staff-tickets-title">
+                            <thead role="rowgroup">
+                                <tr role="row">
+                                    <th scope="col" role="columnheader">№</th>
+                                    <th scope="col" role="columnheader">Клиент</th>
+                                    <th scope="col" role="columnheader">Устройство</th>
+                                    <th scope="col" role="columnheader">Цель</th>
+                                    <th scope="col" role="columnheader">Срочность</th>
+                                    <th scope="col" role="columnheader">Статус</th>
+                                    <th scope="col" role="columnheader" aria-sort="descending">Создана <span aria-hidden="true">↓</span></th>
+                                </tr>
+                            </thead>
+                            <tbody role="rowgroup" data-ticket-rows></tbody>
+                        </table>
+                    </div>
+                    <div class="staff-feedback" data-list-feedback hidden>
+                        <p class="notice notice-error" role="alert" data-list-error></p>
+                        <button class="button button-secondary" type="button" data-list-retry>Повторить загрузку заявок</button>
+                    </div>
+                    <nav class="staff-pagination" aria-label="Страницы заявок" data-pagination hidden>
+                        <button class="button button-secondary" type="button" data-page-prev>Назад</button>
+                        <span class="staff-caption" data-page-number></span>
+                        <button class="button button-secondary" type="button" data-page-next>Далее</button>
+                    </nav>
+                </div>
+            </section>
+        </div>
+
+        <dialog class="ticket-detail surface" aria-labelledby="ticket-detail-title" data-ticket-detail>
+            <header class="ticket-detail-heading">
+                <h2 id="ticket-detail-title" data-detail-title>Заявка</h2>
+                <button class="button button-quiet" type="button" data-detail-close autofocus>Закрыть</button>
+            </header>
+            <p class="staff-caption" data-detail-loading role="status"></p>
+            <div class="staff-feedback" data-detail-feedback hidden>
+                <p class="notice notice-error" role="alert" data-detail-error></p>
+                <button class="button button-secondary" type="button" data-detail-retry>Повторить загрузку заявки</button>
+            </div>
+            <div data-detail-content hidden>
+                <dl class="ticket-facts">
+                    <div><dt>Клиент</dt><dd data-value="customer_name"></dd></div>
+                    <div><dt>Телефон</dt><dd data-value="phone"></dd></div>
+                    <div><dt>Устройство</dt><dd data-value="device"></dd></div>
+                    <div><dt>Цель обращения</dt><dd data-value="category"></dd></div>
+                    <div><dt>Срочность</dt><dd><span class="staff-pill" data-value="priority"></span></dd></div>
+                    <div><dt>Статус</dt><dd><span class="staff-pill" data-value="status"></span></dd></div>
+                    <div><dt>Создана</dt><dd><time data-value="created_at"></time></dd></div>
+                    <div><dt>Обновлена</dt><dd><time data-value="updated_at"></time></dd></div>
+                    <div class="ticket-description"><dt>Описание обращения</dt><dd data-value="description"></dd></div>
+                </dl>
+                <form class="ticket-status" data-status-form>
+                    <div class="field">
+                        <label for="ticket-status">Изменить статус</label>
+                        <span class="select-wrap">
+                            <select id="ticket-status" name="status" disabled></select>
+                        </span>
+                    </div>
+                    <button class="button button-primary" type="submit" disabled>Сохранить статус</button>
+                </form>
+                <p class="notice notice-error" role="alert" data-status-error></p>
+                <p class="staff-caption" role="status" data-status-result></p>
+            </div>
+        </dialog>
+
+        <template data-ticket-row>
+            <tr role="row">
+                <td role="cell"><button class="ticket-open" type="button" data-cell="id"></button></td>
+                <td role="cell">
+                    <strong data-cell="customer_name"></strong>
+                    <span class="staff-caption ticket-phone" data-cell="phone"></span>
+                </td>
+                <td role="cell" data-label="Устройство"><span data-cell="device"></span></td>
+                <td role="cell" data-label="Цель"><span data-cell="category"></span></td>
+                <td role="cell" data-label="Срочность"><span class="staff-pill" data-cell="priority"></span></td>
+                <td role="cell" data-label="Статус"><span class="staff-pill" data-cell="status"></span></td>
+                <td role="cell" data-label="Создана">
+                    <time data-cell="created_at"><span data-date></span><span class="staff-caption" data-time></span></time>
+                </td>
+            </tr>
+        </template>
+
+        <noscript><p class="notice notice-error">Включите JavaScript для работы с заявками и выхода из панели.</p></noscript>
+    </div>
 {% endblock %}

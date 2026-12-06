@@ -50,7 +50,8 @@ class TicketRepository:
 
     def page(self, query: TicketListQuery) -> tuple[list[Ticket], int]:
         filtered = self._filtered(
-            status=query.status, category=query.category, priority=query.priority, search=query.search
+            status=query.status, category=query.category, priority=query.priority, search=query.search,
+            search_in_description=query.search_in_description,
         ).cte()
         page = (
             select(filtered)
@@ -71,6 +72,10 @@ class TicketRepository:
         rows = self.session.execute(statement).all()
         return [item for item, _ in rows if item is not None], rows[0].total
 
+    def count_by_status(self) -> dict[TicketStatus, int]:
+        statement = select(Ticket.status, func.count()).group_by(Ticket.status)
+        return {status: count for status, count in self.session.execute(statement)}
+
     def _filtered(
         self,
         *,
@@ -78,6 +83,7 @@ class TicketRepository:
         category: TicketCategory | None,
         priority: TicketPriority | None,
         search: str | None = None,
+        search_in_description: bool = True,
     ) -> Select[tuple[Ticket]]:
         query = select(Ticket)
         if status is not None:
@@ -88,7 +94,9 @@ class TicketRepository:
             query = query.where(Ticket.priority == priority)
         if search:
             term = search.casefold()
-            columns = (Ticket.customer_name, Ticket.phone, Ticket.device, Ticket.description)
+            columns = [Ticket.customer_name, Ticket.phone, Ticket.device]
+            if search_in_description:
+                columns.append(Ticket.description)
             matches = (func.instr(func.unicode_casefold(column), term) > 0 for column in columns)
             query = query.where(or_(*matches))
         return query

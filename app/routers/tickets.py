@@ -2,6 +2,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 
+from app.models.enums import TicketStatus
 from app.routers.auth import Database, require_employee, require_employee_csrf
 from app.schemas.ticket import TicketListQuery, TicketPage, TicketRead, TicketStatusUpdate
 from app.services.tickets import InvalidStatusTransition, TicketNotFound, TicketService
@@ -14,6 +15,11 @@ TICKET_NOT_FOUND = "Заявка не найдена."
 @router.get("")
 def list_tickets(query: Annotated[TicketListQuery, Query()], database: Database) -> TicketPage:
     return TicketService(database).list(query)
+
+
+@router.get("/summary")
+def ticket_summary(database: Database) -> dict[TicketStatus, int]:
+    return TicketService(database).summary()
 
 
 @router.get("/{ticket_id}")
