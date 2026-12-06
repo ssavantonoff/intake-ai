@@ -3,6 +3,13 @@
 {% block title %}Клиентский чат{% endblock %}
 {% block page_class %}chat-page{% endblock %}
 
+{% block nav_action %}
+    <div class="nav-actions">
+        <button class="button button-quiet" type="button" data-chat-reset hidden disabled>Новый диалог</button>
+        {{ super() }}
+    </div>
+{% endblock %}
+
 {% block content %}
     <section id="intake-chat" class="intake-chat" aria-label="Клиентский чат"
              data-history="{{ url_for('chat_history') }}"
@@ -73,8 +80,8 @@
                         </div>
                         <p class="notice notice-error" data-draft-error role="alert"></p>
                         <div class="card-actions">
-                            <button class="button button-secondary" type="submit" disabled>Сохранить правки</button>
-                            <button class="button button-primary" type="button" data-draft-confirm disabled>Подтвердить заявку</button>
+                            <button class="button button-secondary" type="button" data-draft-revert hidden>Отменить правки</button>
+                            <button class="button button-primary" type="submit" data-draft-confirm disabled>Подтвердить заявку</button>
                         </div>
                     </fieldset>
                 </form>
@@ -100,7 +107,6 @@
                     <div class="composer-actions">
                         <button class="button button-quiet" type="button" data-chat-manual hidden disabled>Заполнить вручную</button>
                         <button class="button button-quiet" type="button" data-chat-cancel hidden disabled>Отменить обработку</button>
-                        <button class="button button-quiet reset-button" type="button" data-chat-reset disabled>Новый диалог</button>
                     </div>
                 </form>
             </div>

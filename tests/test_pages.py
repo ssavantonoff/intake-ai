@@ -39,7 +39,8 @@ async def test_chat_page_offers_all_editable_fields_and_explicit_confirmation(cl
     html = (await client.get("/")).text
     assert "/api/chat/draft" in html and "/api/chat/confirm" in html
     assert "Предварительная заявка" in html and "Подтвердить заявку" in html
-    assert "Сохранить правки" in html
+    assert 'type="submit" data-draft-confirm disabled>Подтвердить заявку' in html
+    assert "Сохранить правки" not in html
     for field in ("customer_name", "phone", "device", "description", "category", "priority"):
         assert f'name="{field}"' in html
 
@@ -55,6 +56,7 @@ async def test_chat_starts_with_hidden_draft_and_manual_entry(client: AsyncClien
     assert '<meta charset="utf-8">' in html
     assert re.search(r'<form [^>]*\bdata-draft-form\b[^>]*\bhidden\b[^>]*>', html)
     assert 'data-chat-manual hidden disabled>Заполнить вручную' in html
+    assert re.search(r'<nav\b[^>]*>.*data-chat-reset hidden disabled>Новый диалог.*</nav>', html, re.S)
 
 async def test_chat_has_labeled_log_and_hidden_success_card(client: AsyncClient) -> None:
     html = (await client.get("/")).text

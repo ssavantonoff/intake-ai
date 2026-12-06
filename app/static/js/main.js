@@ -50,7 +50,7 @@ function bindIntakeChat(chat) {
     const form = chat.querySelector('[data-chat-form]');
     const input = form.elements.message;
     const send = form.querySelector('button[type="submit"]');
-    const reset = form.querySelector('[data-chat-reset]');
+    const reset = document.querySelector('.site-header [data-chat-reset]');
     const cancel = form.querySelector('[data-chat-cancel]');
     const manual = form.querySelector('[data-chat-manual]');
     const scroll = chat.querySelector('[data-chat-scroll]');
@@ -68,8 +68,15 @@ function bindIntakeChat(chat) {
     const draftTitle = draftForm.querySelector('[data-draft-title]');
     const draftStatus = draftForm.querySelector('[data-draft-status]');
     const draftError = draftForm.querySelector('[data-draft-error]');
-    const saveDraft = draftForm.querySelector('button[type="submit"]');
     const confirmDraft = draftForm.querySelector('[data-draft-confirm]');
+    const revertDraft = draftForm.querySelector('[data-draft-revert]');
+    const requiredFields = ['customer_name', 'phone', 'device', 'category', 'description'];
+    const waiting = document.createElement('li');
+    waiting.className = 'chat-status';
+    waiting.dataset.working = 'true';
+    waiting.dataset.chatWaiting = '';
+    waiting.setAttribute('role', 'status');
+    waiting.textContent = 'Ожидаем ответ…';
     let draft = null;
     let csrfToken = '';
     let completed = false;
@@ -77,6 +84,9 @@ function bindIntakeChat(chat) {
     let pending = false;
     let cancelling = false;
     let activeMessage = null;
+    let deliveryToCheck = null;
+    let historyTimer;
+    let reviewConversation = null;
     const manualKey = 'intake-chat.manual-conversation';
     let manualConversation = null;
     try {
@@ -107,11 +117,15 @@ function bindIntakeChat(chat) {
     viewport?.addEventListener('resize', fitVisibleViewport);
     fitVisibleViewport();
 
-    function moveToEnd({ smooth = false, review = false } = {}) {
+    function moveToEnd({ smooth = false, review = false, message = null } = {}) {
         requestAnimationFrame(() => {
-            const offset = review && !draftForm.hidden
-                ? scroll.scrollTop + draftForm.getBoundingClientRect().top - scroll.getBoundingClientRect().top - 14
-                : scroll.scrollHeight;
+            const viewportRect = scroll.getBoundingClientRect();
+            let offset = scroll.scrollHeight;
+            if (review && !draftForm.hidden) {
+                offset = scroll.scrollTop + draftForm.getBoundingClientRect().top - viewportRect.top - 14;
+            } else if (message?.isConnected) {
+                offset = Math.max(0, scroll.scrollTop + message.getBoundingClientRect().bottom - viewportRect.bottom + 16);
+            }
             scroll.scrollTo({ top: offset, behavior: smooth && !reducedMotion.matches ? 'smooth' : 'auto' });
         });
     }
@@ -142,6 +156,7 @@ function bindIntakeChat(chat) {
         bubble.append(label, content);
         entry.append(bubble);
         historyList.append(entry);
+        return entry;
     }
 
     function editedFields() {
@@ -153,43 +168,47 @@ function bindIntakeChat(chat) {
     }
 
     function updateControls() {
-        const ready = draft && !draft.processing && draft.missing_fields.length === 0;
+        const ready = draft && !draft.processing && !draft.awaiting_device_model && draft.missing_fields.length === 0;
+        if (ready) reviewConversation = draft.conversation_id;
         const manualMode = draft && manualConversation === draft.conversation_id;
-        const reveal = draftForm.hidden && !completed && (ready || manualMode);
-        draftForm.hidden = completed || !(ready || manualMode);
+        const reviewing = draft && !draft.awaiting_device_model && reviewConversation === draft.conversation_id;
+        const reveal = draftForm.hidden && !completed && (reviewing || manualMode);
+        draftForm.hidden = completed || !(reviewing || manualMode);
         if (reveal) {
             draftForm.classList.add('draft-card-reveal');
             moveToEnd({ smooth: true, review: true });
         }
         if (draftForm.hidden) draftForm.classList.remove('draft-card-reveal');
-        welcome.hidden = completed || !draftForm.hidden || historyList.children.length > 0;
+        const processing = Boolean(activeMessage || draft?.processing || deliveryToCheck);
+        if (processing && !waiting.isConnected) historyList.append(waiting);
+        if (!processing) waiting.remove();
+        const hasMessages = Boolean(historyList.querySelector('.chat-message'));
+        welcome.hidden = completed || !draftForm.hidden || hasMessages || processing;
         composer.hidden = completed;
         success.hidden = !completed || ticketId === null;
         successTitle.textContent = ticketId === null ? '' : `Заявка №${ticketId} принята`;
         const dirty = Object.keys(editedFields()).length > 0;
         const busy = pending || cancelling;
-        if (!busy) {
-            status.textContent = draft?.processing ? 'Чат обрабатывает сообщение…' : '';
-            status.dataset.working = String(Boolean(draft?.processing));
-        }
-        input.disabled = !csrfToken || completed || dirty;
+        input.disabled = !csrfToken || completed || dirty || (!activeMessage && processing);
         input.readOnly = busy;
-        send.disabled = input.disabled || busy || !input.value.trim();
-        reset.disabled = successReset.disabled = !csrfToken || busy;
+        send.disabled = input.disabled || busy || processing || !input.value.trim();
+        reset.hidden = !hasMessages;
+        reset.disabled = successReset.disabled = !csrfToken || busy || processing;
         cancel.hidden = completed || !(activeMessage || draft?.processing);
         cancel.disabled = cancel.hidden || !csrfToken || cancelling || (pending && !activeMessage);
         manual.hidden = !draft || completed || !draftForm.hidden || !cancel.hidden;
-        manual.disabled = manual.hidden || !csrfToken || busy;
-        draftFields.disabled = draftForm.hidden || busy || draft.processing;
-        saveDraft.disabled = draftForm.hidden || !dirty || busy || draft?.processing;
-        confirmDraft.disabled = draftForm.hidden || !ready || dirty || busy;
+        manual.disabled = manual.hidden || !csrfToken || busy || processing;
+        draftFields.disabled = draftForm.hidden || busy || processing;
+        confirmDraft.disabled = draftFields.disabled;
+        revertDraft.hidden = !dirty;
         if (draft) {
             draftTitle.textContent = manualMode && !ready ? 'Заполнение вручную' : 'Предварительная заявка';
-            if (dirty) draftStatus.textContent = 'Сохраните правки перед подтверждением или отправкой сообщения.';
-            else if (draft.processing) draftStatus.textContent = 'Можно отменить обработку и заполнить заявку вручную.';
-            else if (draft.missing_fields.length) draftStatus.textContent = 'Заполните все поля, кроме срочности.';
-            else draftStatus.textContent = 'Проверьте данные и подтвердите заявку.';
+            if (processing) draftStatus.textContent = 'Можно отменить обработку и заполнить заявку вручную.';
+            else if (requiredFields.some(name => !draftForm.elements[name].value.trim())) {
+                draftStatus.textContent = 'Заполните все поля, кроме срочности.';
+            } else draftStatus.textContent = 'Проверьте данные и подтвердите заявку.';
         }
+        scheduleHistoryRefresh();
     }
 
     function renderDraft(preview) {
@@ -200,7 +219,8 @@ function bindIntakeChat(chat) {
         }
     }
 
-    function renderHistory(data) {
+    function renderHistory(data, localEdits = editedFields()) {
+        const conversationId = draft?.conversation_id;
         historyList.replaceChildren();
         csrfToken = data.csrf_token;
         completed = data.state === 'completed';
@@ -214,7 +234,19 @@ function bindIntakeChat(chat) {
             appendMessage(message.role, message.content);
         }
         renderDraft(data.draft);
-        moveToEnd({ review: !completed });
+        if (draft?.conversation_id === conversationId) {
+            for (const [name, value] of Object.entries(localEdits)) draftForm.elements[name].value = value ?? '';
+        }
+        if (deliveryToCheck && !draft?.processing) {
+            const { message, copies, conversation } = deliveryToCheck;
+            if (draft?.conversation_id === conversation && messages.filter(row =>
+                row.role === 'user' && row.content === message).length === copies) {
+                input.value = message;
+                sizeMessage();
+            }
+            deliveryToCheck = null;
+        }
+        moveToEnd({ review: !completed && !draft?.processing });
     }
 
     async function readResponse(response) {
@@ -232,7 +264,7 @@ function bindIntakeChat(chat) {
         if (pending || cancelling) return;
         pending = true;
         for (const notice of [error, draftError, successError]) notice.textContent = '';
-        status.dataset.working = 'true';
+        status.dataset.working = String(Boolean(label));
         status.textContent = label;
         updateControls();
         try {
@@ -249,9 +281,30 @@ function bindIntakeChat(chat) {
         }
     }
 
-    async function loadHistory(signal) {
+    async function loadHistory(signal, keepEdits = false) {
         const data = await readResponse(await fetch(chat.dataset.history, { signal }));
-        if (!signal?.aborted) renderHistory(data);
+        const changedConversation = data.draft?.conversation_id !== draft?.conversation_id;
+        if (!signal?.aborted && !(keepEdits && changedConversation)) renderHistory(data);
+    }
+
+    function scheduleHistoryRefresh() {
+        clearTimeout(historyTimer);
+        if (pending || cancelling || activeMessage || !(draft?.processing || deliveryToCheck)) return;
+        historyTimer = setTimeout(async () => {
+            const before = draft;
+            try {
+                const data = await readResponse(await fetch(chat.dataset.history));
+                if (draft === before && !pending && !cancelling) {
+                    if (data.draft?.processing && data.draft.conversation_id === before.conversation_id
+                        && data.draft.revision === before.revision) return;
+                    renderHistory(data);
+                }
+            } catch {
+                // Keep sending blocked until the server can confirm the current state.
+            } finally {
+                updateControls();
+            }
+        }, 1000);
     }
 
     async function sendJSON(endpoint, method, data, signal) {
@@ -263,8 +316,8 @@ function bindIntakeChat(chat) {
         });
     }
 
-    async function readMutation(response) {
-        if (response.status === 409 || response.status === 403) await loadHistory();
+    async function readMutation(response, keepEdits = false) {
+        if (response.status === 409 || response.status === 403) await loadHistory(undefined, keepEdits);
         return readResponse(response);
     }
 
@@ -284,29 +337,42 @@ function bindIntakeChat(chat) {
         if (!message || !csrfToken || completed || send.disabled) return;
         const controller = new AbortController();
         const signal = controller.signal;
+        const conversation = draft.conversation_id;
+        const copies = [...historyList.querySelectorAll('.chat-message-user p')]
+            .filter(bubble => bubble.textContent === message).length;
+        const optimistic = appendMessage('user', message, true);
         // The server advances the current revision when it starts processing a message.
-        activeMessage = { controller, revision: draft.revision + 1 };
+        activeMessage = { controller, revision: draft.revision + 1, optimistic };
+        input.value = '';
+        sizeMessage();
+        moveToEnd({ smooth: true, message: waiting });
         void perform(async () => {
             try {
                 const response = await sendJSON(chat.dataset.message, 'POST', { message }, signal);
-                // Failed extraction can invalidate a field and change the draft version.
-                if (!response.ok && response.status !== 422) await loadHistory(signal);
                 const result = await readResponse(response);
                 if (signal.aborted) return;
-                if (draft && result.draft.revision > draft.revision) {
-                    appendMessage('user', message, true);
+                if (draft?.conversation_id === conversation && result.draft.revision > draft.revision) {
+                    if (!optimistic.isConnected) historyList.append(optimistic);
+                    waiting.remove();
                     appendMessage('assistant', result.message, true);
                     renderDraft(result.draft);
                     moveToEnd({ smooth: true, review: true });
                 }
-                input.value = '';
-                sizeMessage();
             } catch (problem) {
-                if (!signal.aborted) throw problem;
+                optimistic.remove();
+                if (signal.aborted) return;
+                // A failed response can still have changed the draft or committed the message.
+                deliveryToCheck = { conversation, message, copies };
+                try {
+                    await loadHistory(signal);
+                } catch {
+                    // Retry the history lookup without sending the message again.
+                }
+                throw problem;
             } finally {
                 activeMessage = null;
             }
-        }, 'Ожидаем ответ…');
+        }, '');
     });
 
     cancel.addEventListener('click', async () => {
@@ -321,6 +387,8 @@ function bindIntakeChat(chat) {
             const response = await sendJSON(chat.dataset.cancel, 'POST', { revision });
             const preview = await readMutation(response);
             request?.controller.abort();
+            request?.optimistic.remove();
+            deliveryToCheck = null;
             renderDraft(preview);
             openManualDraft();
         } catch (problem) {
@@ -341,21 +409,28 @@ function bindIntakeChat(chat) {
 
     draftForm.addEventListener('input', updateControls);
     draftForm.addEventListener('change', updateControls);
+    revertDraft.addEventListener('click', () => {
+        renderDraft(draft);
+        draftError.textContent = '';
+        updateControls();
+        confirmDraft.focus();
+    });
     draftForm.addEventListener('submit', (event) => {
         event.preventDefault();
-        if (saveDraft.disabled) return;
-        const changes = { revision: draft.revision, fields: editedFields() };
-        void perform(async () => {
-            const response = await sendJSON(chat.dataset.draft, 'PATCH', changes);
-            renderDraft(await readMutation(response));
-        }, 'Сохраняем правки…', draftError);
-    });
-
-    confirmDraft.addEventListener('click', () => {
         if (confirmDraft.disabled) return;
-        const revision = draft.revision;
+        const missing = requiredFields.find(name => !draftForm.elements[name].value.trim());
+        if (missing) {
+            draftError.textContent = 'Заполните обязательные поля заявки перед подтверждением.';
+            draftForm.elements[missing].focus();
+            return;
+        }
+        const changes = editedFields();
         void perform(async () => {
-            const response = await sendJSON(chat.dataset.confirm, 'POST', { revision });
+            if (Object.keys(changes).length) {
+                const response = await sendJSON(chat.dataset.draft, 'PATCH', { revision: draft.revision, fields: changes });
+                renderDraft(await readMutation(response, true));
+            }
+            const response = await sendJSON(chat.dataset.confirm, 'POST', { revision: draft.revision });
             const result = await readMutation(response);
             completed = result.state === 'completed';
             ticketId = result.ticket_id ?? null;
@@ -372,7 +447,7 @@ function bindIntakeChat(chat) {
                 method: 'POST', headers: { 'X-CSRF-Token': csrfToken },
             });
             if (response.status === 409 || response.status === 403) await loadHistory();
-            renderHistory(await readResponse(response));
+            renderHistory(await readResponse(response), {});
             input.value = '';
             sizeMessage();
         }, 'Начинаем новый диалог…', completed ? successError : error);
