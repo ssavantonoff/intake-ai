@@ -145,6 +145,18 @@ def test_placeholder_is_not_a_replacement_for_withdrawn_description():
     assert pending == {"description"}
 
 
+@pytest.mark.parametrize(("description", "message", "withdrawn"), [
+    ("Камера разбита.", "Поправка: камера цела.", True),
+    ("Камера цела, но появляются полосы.", "Уточнение: камера цела.", False),
+    ("Камера разбита.", "Уточнение: батарея исправна.", False),
+    ("Камера разбита.", "Батарея исправна.", False),
+])
+def test_condition_correction_refers_to_an_existing_symptom(description, message, withdrawn):
+    changes, pending = merge(message, draft={"description": description})
+    assert not changes
+    assert ("description" in pending) is withdrawn
+
+
 @pytest.mark.parametrize(("message", "quote"), [
     ("Проверю устройство на выходных.", "Проверю устройство на выходных."),
     ("Указал другую версию цвета.", "Устройство указано неверно."),

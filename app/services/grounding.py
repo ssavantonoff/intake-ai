@@ -37,6 +37,11 @@ CLAUSE_END = re.compile(r"[.!?;\n]")
 DRAFT_ITEM_BOUNDARY = re.compile(DRAFT_ITEM_END, re.I)
 
 CONTRAST = re.compile(r"\bне\b[^.!?;\n]*?[,—]\s*а\s+", re.I)
+CORRECTED_CONDITION = re.compile(
+    r"\b(?P<subject>[а-яё][а-яё-]{3,})\s+"
+    r"(?:цел[аоы]?|исправ(?:ен|на|но|ны)|(?:нормально|исправно)\s+работает|"
+    r"не\s+(?:сломан|разбит|поврежд[её]н)[аоы]?)\b", re.I,
+)
 UNSCOPED_RETRACTION = re.compile(
     r"^\s*(?:я\s+)?(?:ошиб(?:ся|лась)|перепутал[аи]?|указал[аи]?\s+неверно|"
     r"сказал[аи]?\s+неверно|не\s+так\s+написал[аи]?|это\s+(?:неверно|не\s+то)|указанные\s+данные\s+неверны)\s*(?:[,.:;!]|$)", re.I
@@ -133,6 +138,11 @@ def correction_fields(message: str, draft: TicketDraft) -> set[str]:
                     if len(token) >= 3 and any(is_withdrawn(span, clause) for span in matches_in(clause, token)):
                         targets.add(key)
                         break
+        if revised and draft.description and any(
+            matches_in(draft.description, statement["subject"]) and not matches_in(draft.description, statement[0])
+            for statement in CORRECTED_CONDITION.finditer(clause)
+        ):
+            targets.add("description")
         if revised and FIELD_WORDS["category"].search(clause):
             targets.add("category")
         if draft.category:

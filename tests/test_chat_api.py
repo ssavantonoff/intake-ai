@@ -848,6 +848,46 @@ async def test_withdrawal_survives_omitted_model_field(
     assert getattr(load_ticket(application, done.json()["ticket_id"]), key) == expected
 
 
+@pytest.mark.parametrize("description_field", [
+    {},
+    {"description": {
+        "quote": "микрофон не работает… На самом деле микрофон исправен, перестали реагировать кнопки.",
+        "correction": True,
+    }},
+])
+async def test_clear_symptom_retraction_blocks_confirm_without_grounded_replacement(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider, description_field: dict,
+) -> None:
+    token = await bootstrap(client)
+    ai.responses.extend([
+        {
+            **full_extraction(),
+            "device": field("Диктофон Сфера"),
+            "description": {"quote": "микрофон не работает"},
+        },
+        {"topic": "service", **description_field},
+    ])
+    original = await send(
+        client, token, "Андрей, +7 (900) 000-00-01. Диктофон Сфера: микрофон не работает. Нужен ремонт.",
+    )
+    assert original.status_code == 200 and not original.json()["draft"]["missing_fields"]
+
+    corrected = await send(client, token, "На самом деле микрофон исправен, перестали реагировать кнопки.")
+    assert corrected.status_code == 200
+    revision = corrected.json()["draft"]["revision"]
+    blocked = await confirm(client, token, revision)
+    assert blocked.status_code == 422
+    assert corrected.json()["draft"]["fields"]["description"] is None
+    assert "description" in corrected.json()["draft"]["missing_fields"]
+
+    replacement = "Кнопки не реагируют после удара."
+    edited = await edit(client, token, revision, {"description": replacement})
+    assert edited.status_code == 200
+    confirmed = await confirm(client, token, edited.json()["revision"])
+    assert confirmed.status_code == 200
+    assert load_ticket(application, confirmed.json()["ticket_id"]).description == replacement
+
+
 @pytest.mark.parametrize(("utterance", "intent"), [
     ("Во сколько обойдётся установка второго накопителя?", "consultation"),
     ("Хочу убрать пыль из корпуса и кулера.", "maintenance"),
