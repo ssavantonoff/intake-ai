@@ -2,19 +2,24 @@
 <html lang="ru">
 <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
     <title>{% block title %}{% endblock %} · {{ request.app.state.settings.app_name }}</title>
     <link rel="stylesheet" href="{{ url_for('static', path='/css/main.css') }}">
     <script defer src="{{ url_for('static', path='/js/main.js') }}"></script>
 </head>
-<body>
-    <header>
-        <nav aria-label="Основная навигация">
-            <a href="{{ url_for('chat') }}">{{ request.app.state.settings.app_name }}</a>
-            <a href="{{ url_for('login') }}">Вход</a>
+<body class="{% block page_class %}{% endblock %}">
+    <header class="site-header">
+        <nav class="site-nav" aria-label="Основная навигация">
+            <a class="brand" href="{{ url_for('chat') }}">
+                <span class="brand-mark" aria-hidden="true"></span>
+                <span><strong>{{ request.app.state.settings.app_name }}</strong><small>Сервисный центр</small></span>
+            </a>
+            {% block nav_action %}
+            <a class="button button-quiet" href="{{ url_for('login') }}">Вход сотрудника</a>
+            {% endblock %}
         </nav>
     </header>
-    <main>
+    <main class="site-main">
         {% block content %}{% endblock %}
     </main>
 </body>

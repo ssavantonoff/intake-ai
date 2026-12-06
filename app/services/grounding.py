@@ -60,6 +60,7 @@ def asked_questions(reply: str) -> frozenset[str]:
 
 def next_questions(
     missing: Sequence[str], history: Sequence[ChatTurn], already_asked: frozenset[str] = frozenset(),
+    *, limit: int = 2,
 ) -> str:
     asked = [turn.content for turn in history if turn.role == MessageRole.ASSISTANT]
     questions = []
@@ -68,7 +69,7 @@ def next_questions(
             if question not in already_asked and not any(question in reply for reply in asked):
                 questions.append(question)
                 break
-        if len(questions) == 2:
+        if len(questions) == limit:
             break
     return " ".join(questions) or WAITING
 

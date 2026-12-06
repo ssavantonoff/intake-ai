@@ -1224,6 +1224,82 @@ async def test_batch_form_updates_are_atomic(client: AsyncClient, ai: FakeProvid
     assert (await client.get(HISTORY)).json()["draft"] == saved.json()
 
 
+@pytest.mark.parametrize(("device", "answer", "expected"), [
+    ("телевизор", "Это LG 43UP7500.", "телевизор LG 43UP7500"),
+    ("ноут", "Модель: ASUS VivoBook 15", "ноут ASUS VivoBook 15"),
+    ("телефон", "К сожалению, точную модель не помню.", "телефон"),
+])
+async def test_generic_device_prompts_once_and_accepts_model_or_unknown(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider, device: str, answer: str, expected: str,
+) -> None:
+    token = await bootstrap(client)
+    ai.responses.extend([
+        {
+            "topic": "service",
+            "device": field(device),
+            "description": {"quote": "Перестал включаться"},
+            "category": field("repair", "Хочу починить"),
+        },
+        {"topic": "service"},
+        {"topic": "off_topic"},
+    ])
+    first = await send(client, token, f"У меня {device}. Перестал включаться. Хочу починить.")
+    assert first.status_code == 200 and "производителя и модель" in first.json()["message"]
+    assert first.json()["draft"]["awaiting_device_model"]
+
+    contact = await send(client, token, "Меня зовут Ольга. Для связи +7 (901) 000-01-21.")
+    assert contact.status_code == 200 and "производителя и модель" not in contact.json()["message"]
+    preview = (await client.get(HISTORY)).json()["draft"]
+    assert preview["awaiting_device_model"] and preview["missing_fields"] == []
+    assert preview["fields"]["device"] == device
+
+    reply = await send(client, token, answer)
+    assert reply.status_code == 200 and "Проверьте данные заявки" in reply.json()["message"]
+    refreshed = (await client.get(HISTORY)).json()["draft"]
+    assert not refreshed["awaiting_device_model"] and refreshed["fields"]["device"] == expected
+    result = await confirm_preview(client, token, reply)
+    assert load_ticket(application, result.json()["ticket_id"]).device == expected
+
+
+async def test_unknown_model_does_not_restore_withdrawn_device(
+    client: AsyncClient, ai: FakeProvider,
+) -> None:
+    token = await bootstrap(client)
+    ai.responses.extend([
+        {"topic": "service", "device": field("планшет")},
+        {"topic": "service"},
+        {"topic": "service"},
+    ])
+    first = await send(client, token, "У меня планшет. Нужна помощь с экраном.")
+    assert first.json()["draft"]["awaiting_device_model"]
+    await send(client, token, "Уберите устройство, я его указала неверно.")
+    reply = await send(client, token, "Модель не знаю.")
+    preview = reply.json()["draft"]
+    assert "device" in preview["missing_fields"]
+    assert preview["fields"]["device"] is None
+    assert (await confirm(client, token, preview["revision"])).status_code == 422
+
+
+async def test_unknown_model_and_contact_details_can_be_sent_together(client: AsyncClient, ai: FakeProvider):
+    token = await bootstrap(client)
+    ai.responses.extend([
+        {
+            "topic": "service",
+            "device": field("смартфон"),
+            "description": {"quote": "Не держит заряд"},
+            "category": field("diagnostics", "Хочу понять причину"),
+        },
+        {"topic": "service"},
+    ])
+    first = await send(client, token, "У меня смартфон. Не держит заряд. Хочу понять причину.")
+    assert first.json()["draft"]["awaiting_device_model"]
+    reply = await send(client, token, "Модель не знаю, а меня зовут Ирина. Для связи +7 (901) 000-01-21.")
+    draft = reply.json()["draft"]
+    assert draft["fields"]["customer_name"] == "Ирина"
+    assert draft["fields"]["phone"] == "+79010000121"
+    assert not draft["awaiting_device_model"] and draft["missing_fields"] == []
+
+
 async def test_draft_identity_survives_reload_and_changes_on_reset(client: AsyncClient):
     token = await bootstrap(client)
     initial = (await client.get(HISTORY)).json()["draft"]

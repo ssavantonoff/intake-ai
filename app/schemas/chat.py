@@ -51,6 +51,7 @@ class ChatDraftPreview(BaseModel):
     revision: int
     missing_fields: list[str]
     processing: bool = False
+    awaiting_device_model: bool = False
 
 
 class ChatRevisionRequest(BaseModel):

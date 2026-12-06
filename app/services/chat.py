@@ -20,14 +20,17 @@ from app.schemas.chat import (
 )
 from app.schemas.ticket import TicketCreate, TicketDraft
 from app.security import generate_token, hash_session_token
+from app.services.device_names import UNKNOWN_MODEL, generic_device, model_in_reply, without_model_decline
 from app.services.grounding import (
-    OFF_TOPIC, REQUIRED, asked_questions, correction_fields, merge_grounded, next_questions,
+    OFF_TOPIC, REQUIRED, WAITING, asked_questions, correction_fields, merge_grounded, next_questions,
 )
 from app.services.phone import normalize_phone
 
 PENDING_KEY = "_pending_fields"
 ASKED_KEY = "_asked_questions"
 PROCESSING_KEY = "_processing_message"
+MODEL_WAIVED_KEY = "_device_model_waived"
+MODEL_QUESTION = "Подскажите производителя и модель устройства. Если не знаете, так и напишите."
 REVIEW = "Проверьте данные заявки. Их можно исправить перед подтверждением."
 CONFLICT = "Диалог изменился в другом запросе. Обновите историю и попробуйте снова."
 INSTRUCTION_OVERRIDE = re.compile(
@@ -63,14 +66,27 @@ class Snapshot:
     pending: frozenset[str] = frozenset()
     asked: frozenset[str] = frozenset()
     processing: bool = False
+    model_waived: bool = False
 
     @property
     def pending_fields(self) -> frozenset[str]:
         return self.pending | ({"phone"} if self.phone_needs_correction else set())
 
+    @property
+    def awaiting_device_reply(self) -> bool:
+        return (
+            MODEL_QUESTION in self.asked and not self.model_waived and "device" not in self.pending
+            and generic_device(self.draft.device) is not None
+        )
+
+    def accepts_unknown_model(self, message: str) -> bool:
+        rest = without_model_decline(message, prompted=self.awaiting_device_reply)
+        return rest is not None and "device" not in correction_fields(rest, self.draft)
+
 
 def _draft_preview(
     draft: TicketDraft, pending: frozenset[str], revision: int, conversation_id: str, *, processing: bool = False,
+    model_waived: bool = False,
 ) -> ChatDraftPreview:
     fields = draft.model_copy(update={
         **dict.fromkeys(pending),
@@ -83,6 +99,7 @@ def _draft_preview(
         revision=revision,
         missing_fields=[field for field in REQUIRED if not getattr(fields, field)],
         processing=processing,
+        awaiting_device_model=not model_waived and generic_device(fields.device) is not None,
     )
 
 
@@ -96,6 +113,7 @@ def _snapshot(client: ClientChatSession, conversation: Conversation, history: tu
         pending=frozenset(conversation.draft_data.get(PENDING_KEY, ())) & set(REQUIRED),
         asked=frozenset(conversation.draft_data.get(ASKED_KEY, ())),
         processing=bool(conversation.draft_data.get(PROCESSING_KEY)),
+        model_waived=bool(conversation.draft_data.get(MODEL_WAIVED_KEY)),
         history=history,
     )
 
@@ -129,6 +147,7 @@ class ChatService:
                 preview = _draft_preview(
                     snapshot.draft, snapshot.pending_fields, snapshot.revision, snapshot.conversation_id,
                     processing=snapshot.processing,
+                    model_waived=snapshot.model_waived,
                 )
             history = ChatHistory(
                 messages=[
@@ -165,6 +184,8 @@ class ChatService:
         try:
             if blocked:
                 extraction = Extraction(topic="instruction")
+            elif snapshot.awaiting_device_reply and UNKNOWN_MODEL.fullmatch(message):
+                extraction = Extraction(topic="service")
             else:
                 usable_draft = snapshot.draft.model_copy(update=dict.fromkeys(snapshot.pending_fields))
                 result = await self.provider.extract(message, history=snapshot.history, draft=usable_draft)
@@ -188,7 +209,13 @@ class ChatService:
             ))
             pending = snapshot.pending_fields
             if not blocked:
-                pending |= correction_fields(message, snapshot.draft)
+                corrections = correction_fields(message, snapshot.draft)
+                if snapshot.awaiting_device_reply and (
+                    model_in_reply(snapshot.draft.device, message) or snapshot.accepts_unknown_model(message)
+                ):
+                    # A model answer can add detail or leave the known device type in place.
+                    corrections.discard("device")
+                pending |= corrections
             if not self._advance(session, snapshot, pending):
                 raise ChatConflict(CONFLICT)
             self._update_draft(session, snapshot, {}, pending, processing=True)
@@ -213,7 +240,10 @@ class ChatService:
             if not self._advance(session, snapshot, snapshot.pending_fields):
                 raise ChatConflict(CONFLICT)
             self._update_draft(session, snapshot, {}, snapshot.pending_fields)
-            return _draft_preview(snapshot.draft, snapshot.pending_fields, revision + 1, snapshot.conversation_id)
+            return _draft_preview(
+                snapshot.draft, snapshot.pending_fields, revision + 1, snapshot.conversation_id,
+                model_waived=snapshot.model_waived,
+            )
 
     def edit_draft(
         self, token: str | None, csrf_token: str | None, revision: int, fields: EditableDraft,
@@ -241,9 +271,10 @@ class ChatService:
             }
             if not self._advance(session, snapshot, pending):
                 raise ChatConflict(CONFLICT)
-            self._update_draft(session, snapshot, changes, pending)
+            model_waived = snapshot.model_waived or bool(changes.get("device"))
+            self._update_draft(session, snapshot, changes, pending, model_waived=model_waived)
             draft = snapshot.draft.model_copy(update=changes)
-            return _draft_preview(draft, pending, revision + 1, snapshot.conversation_id)
+            return _draft_preview(draft, pending, revision + 1, snapshot.conversation_id, model_waived=model_waived)
 
     def confirm(self, token: str | None, csrf_token: str | None, revision: int) -> ChatReply:
         with self.sessions.begin() as session:
@@ -307,17 +338,21 @@ class ChatService:
     @staticmethod
     def _update_draft(
         session: Session, snapshot: Snapshot, changes: dict[str, str | None], pending: frozenset[str],
-        reply: str = "", *, processing: bool = False,
+        reply: str = "", *, processing: bool = False, model_waived: bool = False,
     ) -> None:
         ordinary_pending = pending - {"phone"}
         metadata = {}
         if ordinary_pending != snapshot.pending:
             metadata[PENDING_KEY] = sorted(ordinary_pending)
         asked = snapshot.asked | asked_questions(reply)
+        if MODEL_QUESTION in reply:
+            asked |= {MODEL_QUESTION}
         if asked != snapshot.asked:
             metadata[ASKED_KEY] = sorted(asked)
         if processing != snapshot.processing:
             metadata[PROCESSING_KEY] = True if processing else None
+        if model_waived and not snapshot.model_waived:
+            metadata[MODEL_WAIVED_KEY] = True
         if changes or metadata:
             ConversationRepository(session).update_draft(
                 snapshot.conversation_id, TicketDraft.model_validate(changes), metadata=metadata,
@@ -326,29 +361,54 @@ class ChatService:
     def _save(self, snapshot: Snapshot, message: str, extraction: Extraction) -> ChatReply:
         pending = snapshot.pending_fields
         changes = {}
+        model_waived = snapshot.model_waived
         if extraction.topic == "service":
             changes, pending = merge_grounded(snapshot.draft, snapshot.history, pending, message, extraction)
         elif not INSTRUCTION_OVERRIDE.search(message):
             # A mistaken topic classification cannot re-enable a clearly withdrawn value.
             pending |= correction_fields(message, snapshot.draft)
+        reply_topic = extraction.topic
+        unknown_model = reply_topic != "instruction" and snapshot.accepts_unknown_model(message)
+        if snapshot.awaiting_device_reply and extraction.topic != "instruction":
+            model = model_in_reply(snapshot.draft.device, message)
+            if model:
+                # The answer is grounded entirely in this message and the previously known type.
+                changes["device"] = model
+                pending -= {"device"}
+                reply_topic = "service"
+            elif unknown_model:
+                # The model can be unknown even though the device type is still valid.
+                changes.pop("device", None)
+                pending -= {"device"}
         draft = snapshot.draft.model_copy(update=changes)
+        if (
+            reply_topic != "instruction" and "device" not in pending and generic_device(draft.device)
+            and unknown_model
+        ):
+            model_waived = True
+            reply_topic = "service"
 
         with self.sessions.begin() as session:
             if not self._advance(session, snapshot, pending):
                 raise ChatConflict(CONFLICT)
             conversations = ConversationRepository(session)
             conversations.add_message(snapshot.conversation_id, MessageCreate(role=MessageRole.USER, content=message))
-            reply_topic = "service" if pending and not INSTRUCTION_OVERRIDE.search(message) else extraction.topic
-            reply = self._reply(snapshot, reply_topic, draft, pending)
-            self._update_draft(session, snapshot, changes, pending, reply.message)
+            if pending and not INSTRUCTION_OVERRIDE.search(message):
+                reply_topic = "service"
+            reply = self._reply(snapshot, reply_topic, draft, pending, model_waived=model_waived)
+            self._update_draft(session, snapshot, changes, pending, reply.message, model_waived=model_waived)
             conversations.add_message(
                 snapshot.conversation_id, MessageCreate(role=MessageRole.ASSISTANT, content=reply.message)
             )
         return reply
 
     @staticmethod
-    def _reply(snapshot: Snapshot, topic: str, draft: TicketDraft, pending: frozenset[str]) -> ChatReply:
-        preview = _draft_preview(draft, pending, snapshot.revision + 1, snapshot.conversation_id)
+    def _reply(
+        snapshot: Snapshot, topic: str, draft: TicketDraft, pending: frozenset[str], *, model_waived: bool,
+    ) -> ChatReply:
+        preview = _draft_preview(
+            draft, pending, snapshot.revision + 1, snapshot.conversation_id, model_waived=model_waived,
+        )
         message = OFF_TOPIC
         if topic == "service":
             missing = sorted(
@@ -356,4 +416,10 @@ class ChatService:
                 key=lambda field: (field != "phone" or field not in pending, field not in pending),
             )
             message = next_questions(missing, snapshot.history, snapshot.asked) if missing else REVIEW
+            if preview.awaiting_device_model:
+                if MODEL_QUESTION not in snapshot.asked:
+                    followup = next_questions(missing, snapshot.history, snapshot.asked, limit=1)
+                    message = MODEL_QUESTION if followup == WAITING else f"{MODEL_QUESTION} {followup}"
+                elif not missing:
+                    message = "Если модель неизвестна, можно продолжить оформление без неё."
         return ChatReply(message=message, state=ConversationState.COLLECTING, draft=preview)

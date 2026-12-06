@@ -40,6 +40,76 @@ AFTER_AMBIGUITY = re.compile(
 )
 BEFORE_PHONE_DAMAGE = re.compile(r"\b(?:сломал\w*|разбил\w*|уронил\w*|залил\w*)\s+(?:(?:мой|свой)\s+)?$", re.IGNORECASE)
 AFTER_PHONE_DAMAGE = re.compile(r"\s+(?:сломал\w*|разбил\w*|треснул\w*|не\s+(?:включается|заряжается|работает))\b", re.IGNORECASE)
+MODEL_REPLY = re.compile(r"(?:(?:это|у меня)\s+|(?:марка|модель)\s*[:—]\s*)?(.+?)\s*[.!]?", re.I)
+UNKNOWN_MODEL = re.compile(
+    r"(?:(?:к сожалению|честно говоря)\s*,\s*)?"
+    r"(?:(?:точную\s+)?(?:модель|марку|производителя)\s+)?"
+    r"(?:не\s+(?:знаю|помню|могу\s+(?:сказать|посмотреть|определить))|без\s+понятия)"
+    r"(?:\s*[,—:]\s*(?:ни\s+)?)?"
+    r"(?:\s*(?:точную\s+)?(?:модель|марку|производителя)(?:\s+(?:и|ни)\s+(?:модель|марку|производителя))?)?"
+    r"\s*[.!]?", re.I,
+)
+MODEL_WORD = re.compile(r"[a-z][a-z0-9-]{1,19}")
+NUMBERED_MODEL = re.compile(r"[0-9]{1,5}[a-zа-яё][a-zа-яё0-9./+-]{0,15}")
+MODEL_SUBJECT = re.compile(r"\b(?:модель|марку|производителя)\b", re.I)
+
+
+def generic_device(value: str | None) -> str | None:
+    if not value:
+        return None
+    name = " ".join(value.casefold().split())
+    name = DEVICE_ALIASES.get(name, name)
+    if name not in DEVICE_TYPES:
+        stem = re.sub(r"(?:ом|[аеуы])$", "", name)
+        name = DEVICE_ALIASES.get(stem, stem)
+    return name if name in DEVICE_TYPES else None
+
+
+def without_model_decline(message: str, *, prompted: bool) -> str | None:
+    if prompted and UNKNOWN_MODEL.fullmatch(message):
+        return ""
+    clauses = re.split(r"[.!?;\n]|,\s*(?:а|но)\s+", message, flags=re.I)
+    remaining = [
+        clause.strip() for clause in clauses
+        if not (MODEL_SUBJECT.search(clause) and UNKNOWN_MODEL.fullmatch(clause.strip()))
+    ]
+    return ". ".join(remaining) if len(remaining) != len(clauses) else None
+
+
+def model_in_reply(device: str, message: str) -> str | None:
+    """Keep the known type and accept a short, unambiguous answer to the model question."""
+    match = MODEL_REPLY.fullmatch(message.strip())
+    if not match:
+        return None
+    detail = match[1]
+    parts = detail.split()
+    if not parts or any(not DEVICE_WORD.fullmatch(word) for word in parts):
+        return None
+    typed = False
+    for count in (2, 1):
+        if len(parts) >= count and (kind := generic_device(" ".join(parts[:count]))):
+            if kind != generic_device(device):
+                return None
+            parts = parts[count:]
+            typed = True
+            break
+    words = _signature(parts)
+    if not 1 <= len(words) <= 5:
+        return None
+    has_model_number = any(
+        NUMBERED_MODEL.fullmatch(word) or (MODEL_SUFFIX.fullmatch(word) and re.search(r"\d", word)) for word in words
+    )
+    if words[0] not in DEVICE_BRANDS | DEVICE_FAMILIES and not (
+        has_model_number and (len(words) > 1 or re.search(r"[a-zа-яё]", words[0]))
+    ):
+        return None
+    if not all(
+        word in DEVICE_BRANDS | DEVICE_FAMILIES or MODEL_SUFFIX.fullmatch(word)
+        or NUMBERED_MODEL.fullmatch(word) or (has_model_number and MODEL_WORD.fullmatch(word)) for word in words
+    ):
+        return None
+    combined = detail if typed else f"{device} {detail}"
+    return combined if len(combined) <= 200 else None
 
 
 def _signature(words: list[str]) -> list[str]:

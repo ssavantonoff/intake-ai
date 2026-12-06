@@ -1,21 +1,29 @@
 {% extends "base.html" %}
 
 {% block title %}Вход{% endblock %}
+{% block page_class %}login-page{% endblock %}
+{% block nav_action %}<a class="button button-quiet" href="{{ url_for('chat') }}">К клиентскому чату</a>{% endblock %}
 
 {% block content %}
-    <h1>Вход</h1>
-    <form id="login-form" method="post"
-          data-endpoint="{{ url_for('login_api') }}"
-          data-redirect="{{ url_for('dashboard') }}"
-          data-csrf-token="{{ csrf_token }}">
-        <p><label for="username">Имя пользователя</label><br>
-            <input id="username" name="username" autocomplete="username" maxlength="100" required>
-        </p>
-        <p><label for="password">Пароль</label><br>
-            <input id="password" name="password" type="password" autocomplete="current-password"
-                   maxlength="128" required>
-        </p>
-        <button type="submit">Войти</button>
-        <p role="alert" data-error></p>
-    </form>
+    <section class="login-card surface" aria-labelledby="login-title">
+        <span class="brand-mark login-mark" aria-hidden="true"></span>
+        <h1 id="login-title">Вход</h1>
+        <p>Для сотрудников сервисного центра.</p>
+        <form id="login-form" method="post"
+              data-endpoint="{{ url_for('login_api') }}"
+              data-redirect="{{ url_for('dashboard') }}"
+              data-csrf-token="{{ csrf_token }}">
+            <div class="field">
+                <label for="username">Имя пользователя</label>
+                <input id="username" name="username" autocomplete="username" maxlength="100" required>
+            </div>
+            <div class="field">
+                <label for="password">Пароль</label>
+                <input id="password" name="password" type="password" autocomplete="current-password"
+                       maxlength="128" required>
+            </div>
+            <p class="notice notice-error" role="alert" data-error></p>
+            <button class="button button-primary" type="submit">Войти</button>
+        </form>
+    </section>
 {% endblock %}
