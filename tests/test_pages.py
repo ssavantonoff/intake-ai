@@ -1,3 +1,5 @@
+import re
+
 import pytest
 from httpx import AsyncClient
 
@@ -6,7 +8,7 @@ pytestmark = pytest.mark.anyio
 
 @pytest.mark.parametrize(
     ("path", "heading"),
-    [("/", "Клиентский чат"), ("/login", "Вход")],
+    [("/", "Здравствуйте!"), ("/login", "Вход")],
 )
 async def test_page_renders_russian_html(client: AsyncClient, path: str, heading: str) -> None:
     response = await client.get(path)
@@ -14,7 +16,7 @@ async def test_page_renders_russian_html(client: AsyncClient, path: str, heading
     assert response.status_code == 200
     assert response.headers["content-type"] == "text/html; charset=utf-8"
     assert '<html lang="ru">' in response.text
-    assert f"<h1>{heading}</h1>" in response.text
+    assert re.search(rf"<h1(?: [^>]*)?>{re.escape(heading)}</h1>", response.text)
     assert "/static/css/main.css" in response.text
     assert "/static/js/main.js" in response.text
 
@@ -51,5 +53,13 @@ async def test_chat_page_offers_cancel_processing_action(client: AsyncClient) ->
 async def test_chat_starts_with_hidden_draft_and_manual_entry(client: AsyncClient) -> None:
     html = (await client.get("/")).content.decode("utf-8")
     assert '<meta charset="utf-8">' in html
-    assert '<form data-draft-form aria-labelledby="draft-title" hidden>' in html
+    assert re.search(r'<form [^>]*\bdata-draft-form\b[^>]*\bhidden\b[^>]*>', html)
     assert 'data-chat-manual hidden disabled>Заполнить вручную' in html
+
+async def test_chat_has_labeled_log_and_hidden_success_card(client: AsyncClient) -> None:
+    html = (await client.get("/")).text
+    assert 'data-history-list aria-label="Переписка" aria-live="polite"' in html
+    assert 'data-chat-success aria-labelledby="success-title" hidden' in html
+    assert 'data-success-reset>Новое обращение' in html
+    assert 'data-draft-error role="alert"' in html
+    assert 'for="chat-message">Сообщение' in html

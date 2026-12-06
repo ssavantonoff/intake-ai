@@ -1,60 +1,109 @@
 {% extends "base.html" %}
 
 {% block title %}Клиентский чат{% endblock %}
+{% block page_class %}chat-page{% endblock %}
 
 {% block content %}
-    <h1>Клиентский чат</h1>
-    <p>Расскажите, с чем нужна помощь.</p>
-    <section id="intake-chat"
+    <section id="intake-chat" class="intake-chat" aria-label="Клиентский чат"
              data-history="{{ url_for('chat_history') }}"
              data-message="{{ url_for('chat_message') }}"
              data-draft="{{ url_for('chat_draft') }}"
              data-confirm="{{ url_for('chat_confirm') }}"
              data-cancel="{{ url_for('chat_cancel') }}"
              data-reset="{{ url_for('chat_reset') }}">
-        <ul class="chat-history" data-history-list aria-label="Переписка" aria-live="polite"></ul>
-        <p data-chat-status role="status"></p>
-        <p data-chat-error role="alert"></p>
-        <form data-chat-form method="post">
-            <label for="chat-message">Сообщение</label>
-            <textarea id="chat-message" name="message" rows="3" maxlength="4000" required disabled></textarea>
-            <button type="submit" disabled>Отправить</button>
-            <button type="button" data-chat-cancel hidden disabled>Отменить обработку</button>
-            <button type="button" data-chat-reset disabled>Новый диалог</button>
-            <button type="button" data-chat-manual hidden disabled>Заполнить вручную</button>
-        </form>
-        <form data-draft-form aria-labelledby="draft-title" hidden>
-            <h2 id="draft-title">Предварительная заявка</h2>
-            <p data-draft-status role="status">Заполните все поля, кроме срочности.</p>
-            <fieldset disabled>
-                <legend>Данные заявки</legend>
-                <label for="draft-name">Имя</label>
-                <input id="draft-name" name="customer_name" maxlength="100" autocomplete="name">
-                <label for="draft-phone">Контактный телефон</label>
-                <input id="draft-phone" name="phone" type="tel" maxlength="32" autocomplete="tel">
-                <label for="draft-device">Устройство</label>
-                <input id="draft-device" name="device" maxlength="200">
-                <label for="draft-description">Описание обращения</label>
-                <textarea id="draft-description" name="description" rows="4" maxlength="5000"></textarea>
-                <label for="draft-category">Цель обращения</label>
-                <select id="draft-category" name="category">
-                    <option value="">Выберите цель</option>
-                    <option value="repair">Ремонт</option>
-                    <option value="diagnostics">Диагностика</option>
-                    <option value="maintenance">Обслуживание</option>
-                    <option value="consultation">Консультация</option>
-                    <option value="other">Другое</option>
-                </select>
-                <label for="draft-priority">Срочность</label>
-                <select id="draft-priority" name="priority">
-                    <option value="unspecified">Не указана</option>
-                    <option value="low">Низкая</option>
-                    <option value="normal">Обычная</option>
-                    <option value="high">Высокая</option>
-                </select>
-                <button type="submit" disabled>Сохранить правки</button>
-                <button type="button" data-draft-confirm disabled>Подтвердить заявку</button>
-            </fieldset>
-        </form>
+        <div class="chat-scroll" data-chat-scroll>
+            <div class="chat-feed">
+                <section class="welcome surface" data-chat-welcome aria-labelledby="welcome-title">
+                    <span class="brand-mark welcome-mark" aria-hidden="true"></span>
+                    <h1 id="welcome-title">Здравствуйте!</h1>
+                    <p>Помогу оформить заявку в сервисный центр. Расскажите, какое у вас устройство и с чем нужна помощь.</p>
+                </section>
+                <ul class="chat-history" data-history-list aria-label="Переписка" aria-live="polite"></ul>
+                <form class="draft-card surface" data-draft-form aria-labelledby="draft-title" hidden>
+                    <header class="card-heading">
+                        <span class="card-symbol" aria-hidden="true">✎</span>
+                        <div>
+                            <h2 id="draft-title" data-draft-title>Предварительная заявка</h2>
+                            <p data-draft-status role="status">Заполните все поля, кроме срочности.</p>
+                        </div>
+                    </header>
+                    <fieldset disabled>
+                        <legend class="sr-only">Данные заявки</legend>
+                        <div class="field-grid">
+                            <div class="field">
+                                <label for="draft-name">Имя</label>
+                                <input id="draft-name" name="customer_name" maxlength="100" autocomplete="name" placeholder="Как к вам обращаться">
+                            </div>
+                            <div class="field">
+                                <label for="draft-phone">Контактный телефон</label>
+                                <input id="draft-phone" name="phone" type="tel" maxlength="32" autocomplete="tel" placeholder="+7">
+                            </div>
+                            <div class="field">
+                                <label for="draft-device">Устройство</label>
+                                <input id="draft-device" name="device" maxlength="200" placeholder="Тип и модель">
+                            </div>
+                            <div class="field">
+                                <label for="draft-category">Цель обращения</label>
+                                <span class="select-wrap">
+                                    <select id="draft-category" name="category">
+                                        <option value="">Выберите цель</option>
+                                        <option value="repair">Ремонт</option>
+                                        <option value="diagnostics">Диагностика</option>
+                                        <option value="maintenance">Обслуживание</option>
+                                        <option value="consultation">Консультация</option>
+                                        <option value="other">Другое</option>
+                                    </select>
+                                </span>
+                            </div>
+                            <div class="field field-wide">
+                                <label for="draft-description">Описание обращения</label>
+                                <textarea id="draft-description" name="description" rows="3" maxlength="5000" placeholder="Опишите, с чем нужна помощь"></textarea>
+                            </div>
+                            <div class="field">
+                                <label for="draft-priority">Срочность</label>
+                                <span class="select-wrap">
+                                    <select id="draft-priority" name="priority">
+                                        <option value="unspecified">Не указана</option>
+                                        <option value="low">Низкая</option>
+                                        <option value="normal">Обычная</option>
+                                        <option value="high">Высокая</option>
+                                    </select>
+                                </span>
+                            </div>
+                        </div>
+                        <p class="notice notice-error" data-draft-error role="alert"></p>
+                        <div class="card-actions">
+                            <button class="button button-secondary" type="submit" disabled>Сохранить правки</button>
+                            <button class="button button-primary" type="button" data-draft-confirm disabled>Подтвердить заявку</button>
+                        </div>
+                    </fieldset>
+                </form>
+                <section class="success-card surface" data-chat-success aria-labelledby="success-title" hidden>
+                    <span class="success-mark" aria-hidden="true">✓</span>
+                    <h2 id="success-title" data-success-title tabindex="-1"></h2>
+                    <p>Сотрудник сервисного центра свяжется с вами по указанному номеру.</p>
+                    <p class="notice notice-error" data-success-error role="alert"></p>
+                    <button class="button button-primary" type="button" data-success-reset>Новое обращение</button>
+                </section>
+            </div>
+        </div>
+        <div class="composer-area" data-chat-composer>
+            <div class="composer">
+                <p class="notice notice-error" data-chat-error role="alert"></p>
+                <p class="chat-status" data-chat-status role="status"></p>
+                <form data-chat-form method="post">
+                    <div class="message-entry surface">
+                        <label class="sr-only" for="chat-message">Сообщение</label>
+                        <textarea id="chat-message" name="message" rows="1" maxlength="4000" placeholder="Напишите, с чем нужна помощь…" enterkeyhint="send" required disabled></textarea>
+                        <button class="button button-primary send-button" type="submit" aria-label="Отправить" disabled><span aria-hidden="true">↑</span></button>
+                    </div>
+                    <div class="composer-actions">
+                        <button class="button button-quiet" type="button" data-chat-manual hidden disabled>Заполнить вручную</button>
+                        <button class="button button-quiet" type="button" data-chat-cancel hidden disabled>Отменить обработку</button>
+                        <button class="button button-quiet reset-button" type="button" data-chat-reset disabled>Новый диалог</button>
+                    </div>
+                </form>
+            </div>
+        </div>
     </section>
 {% endblock %}
