@@ -1169,3 +1169,71 @@ async def test_cancel_requires_origin_csrf_and_active_processing(client: AsyncCl
     assert (await client.post(CANCEL, json={"revision": "0"}, headers={CSRF_HEADER: token})).status_code == 422
     assert (await cancel_processing(client, token, draft["revision"])).status_code == 409
     assert (await client.get(HISTORY)).json()["draft"] == draft
+
+
+async def test_multiple_chat_corrections_and_cyrillic_round_trip(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider, employee_csrf: str,
+) -> None:
+    token = await bootstrap(client)
+    ai.responses.extend([full_extraction(), {"topic": "service"}])
+    initial = (await send(client, token, FULL_MESSAGE)).json()["draft"]
+    update = await send(
+        client, token,
+        "Поправка: имя: Алёна, устройство: Принтер HP LaserJet, "
+        "описание: Не захватывает бумагу, особенно после перерыва, телефон: 9010000142.",
+    )
+    assert update.status_code == 200 and update.json()["ticket_id"] is None
+    final = update.json()["draft"]
+    assert final["conversation_id"] == initial["conversation_id"]
+    assert final["missing_fields"] == []
+    contact = {
+        "customer_name": "Алёна",
+        "phone": "+79010000142",
+        "device": "Принтер HP LaserJet",
+        "description": "Не захватывает бумагу, особенно после перерыва",
+    }
+    assert final["fields"] == {**initial["fields"], **contact}
+    assert (await client.get(HISTORY)).json()["draft"] == final
+    assert (await confirm(client, token, initial["revision"])).status_code == 409
+    confirmed = await confirm(client, token, final["revision"])
+    assert confirmed.status_code == 200
+    ticket_id = confirmed.json()["ticket_id"]
+    ticket = load_ticket(application, ticket_id)
+    assert {name: getattr(ticket, name) for name in contact} == contact
+
+    # Decode the raw response bytes explicitly to check the client-to-SQLite-to-API encoding.
+    detail = await client.get(f"/api/tickets/{ticket_id}")
+    assert detail.status_code == 200
+    result = json.loads(detail.content.decode("utf-8"))
+    assert {name: result[name] for name in contact} == contact
+
+
+async def test_batch_form_updates_are_atomic(client: AsyncClient, ai: FakeProvider):
+    token = await bootstrap(client)
+    ai.responses.append(full_extraction())
+    old = (await send(client, token, FULL_MESSAGE)).json()["draft"]
+    changes = {"customer_name": "Фёдор", "device": "Телевизор", "phone": "9000000015"}
+    invalid = await edit(client, token, old["revision"], {**changes, "phone": "123"})
+    assert invalid.status_code == 422
+    assert (await client.get(HISTORY)).json()["draft"] == old
+
+    saved = await edit(client, token, old["revision"], changes)
+    assert saved.status_code == 200
+    assert saved.json()["fields"] == {**old["fields"], **changes, "phone": "+79000000015"}
+    assert (await confirm(client, token, old["revision"])).status_code == 409
+    assert (await client.get(HISTORY)).json()["draft"] == saved.json()
+
+
+async def test_draft_identity_survives_reload_and_changes_on_reset(client: AsyncClient):
+    token = await bootstrap(client)
+    initial = (await client.get(HISTORY)).json()["draft"]
+    saved = await edit(client, token, initial["revision"], {"device": "Проектор", "customer_name": "Юлия"})
+    assert saved.status_code == 200
+    assert saved.json()["conversation_id"] == initial["conversation_id"]
+    assert (await client.get(HISTORY)).json()["draft"] == saved.json()
+
+    reset = await client.post(RESET, headers={CSRF_HEADER: token})
+    assert reset.status_code == 200
+    draft = reset.json()["draft"]
+    assert draft["conversation_id"] != initial["conversation_id"] and draft["fields"]["device"] is None
+    assert (await client.get(HISTORY)).json()["draft"] == draft

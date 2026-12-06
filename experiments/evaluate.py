@@ -210,10 +210,10 @@ def evaluate(
     raw = _raw_view(scenario, data) if data is not None else _assess(
         scenario.raw, {}, set(), set(), scenario, errors=[failure],
     )
-    primary = _program_view(scenario, data, a2=variant.id == "A2")
+    primary = _program_view(scenario, data, a2=variant.current_validation)
     result = {"raw": raw, "after_validation": primary}
     if compare_a2:
-        checked = primary if variant.id == "A2" else _program_view(scenario, data, a2=True)
+        checked = primary if variant.current_validation else _program_view(scenario, data, a2=True)
         shared_raw = _raw_view(scenario, data, shared=True) if data is not None else raw
         result["raw_a2_criteria"] = shared_raw
         result["after_a2_validation"] = checked

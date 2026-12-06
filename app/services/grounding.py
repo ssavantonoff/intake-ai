@@ -6,7 +6,7 @@ from app.models.enums import MessageRole, TicketPriority
 from app.schemas.ticket import TicketDraft
 from app.services.contact import CONTACT, read_contact
 from app.services.device_names import (
-    AFTER_AMBIGUITY, BEFORE_AMBIGUITY, DEVICE_ALIASES, DEVICE_TYPES, DEVICE_VALUE,
+    AFTER_AMBIGUITY, BEFORE_AMBIGUITY, DEVICE_ALIASES, DEVICE_BRANDS, DEVICE_TYPES, DEVICE_VALUE,
     DEVICE_WORD, device_from_quote, quoted_device,
 )
 from app.services.intake_evidence import (
@@ -14,7 +14,7 @@ from app.services.intake_evidence import (
     negated_intent, requested_categories,
 )
 from app.services.phone import normalize_phone, phone_is_quoted
-from app.services.source_text import SourceSpan, find_source, matches_in
+from app.services.source_text import DRAFT_ITEM_END, SourceSpan, find_source, matches_in
 from app.services.urgency import read_priority
 
 REQUIRED = ("device", "description", "customer_name", "phone", "category")
@@ -34,6 +34,7 @@ PHONE_QUESTION = re.compile(r"(?:телефон|номер\s+для\s+связи
 NAME_FOLLOWUP = re.compile(r"[А-ЯЁA-Z][а-яёa-z]+(?:[- ][А-ЯЁA-Z][а-яёa-z]+){0,2}[.!]?")
 TYPED_DEVICES = DEVICE_TYPES | {"пк", "проектор", "сканер", "роутер", "мфу"}
 CLAUSE_END = re.compile(r"[.!?;\n]")
+DRAFT_ITEM_BOUNDARY = re.compile(DRAFT_ITEM_END, re.I)
 
 CONTRAST = re.compile(r"\bне\b[^.!?;\n]*?[,—]\s*а\s+", re.I)
 UNSCOPED_RETRACTION = re.compile(
@@ -45,8 +46,11 @@ MISSING_DETAIL = re.compile(
     r"(?:позже\s+)?(?:уточню|сообщу|напишу)(?:\s+позже)?)[.!]?\s*$", re.I
 )
 REPLACEMENT_LABELS = {
-    "device": re.compile(r"\b(?:устройство|модель|марка)\s*[:—]\s*(?P<value>[^.!?;\n]+)", re.I),
-    "description": re.compile(r"\b(?:описание|обстоятельства|симптомы)\s*[:—]\s*(?P<value>[^.!?;\n]+)", re.I),
+    key: re.compile(rf"\b(?:{labels})\s*[:—]\s*(?P<value>[^.!?;\n]+?)(?={DRAFT_ITEM_END}|$)", re.I)
+    for key, labels in {
+        "device": "устройство|модель|марка",
+        "description": "описание|обстоятельства|симптомы",
+    }.items()
 }
 
 
@@ -163,7 +167,7 @@ def is_withdrawn(span: SourceSpan, message: str) -> bool:
     return bool(
         re.search(r"\b(?:не|кроме|вместо|раньше|ранее|прежн(?:ий|яя|ее)|не\s+указывайте)\s+(?:(?:мой|моя|моё|этот)\s+)?$", before, re.I)
         or re.match(r"^\s*[,—:]?\s*(?:(?:мне|уже|больше)\s+)*(?:не\s+(?:мо[йяё]|актуальн\w*|верн\w*|нуж\w*|треб\w*)|неверн\w*|ошибочн\w*|неправильн\w*)\b", after, re.I)
-        or WITHDRAWAL_COMMAND.search(CLAUSE_END.split(before)[-1])
+        or WITHDRAWAL_COMMAND.search(DRAFT_ITEM_BOUNDARY.split(before)[-1])
     )
 
 
@@ -225,7 +229,11 @@ def _labelled_device(span: SourceSpan, message: str) -> str | None:
         if (
             type_name in TYPED_DEVICES and model
             and all(re.fullmatch(r"[a-z0-9][a-z0-9.+-]*", word, re.I) for word in model)
-            and any(re.search(r"[0-9]", word) for word in model)
+            and (
+                any(re.search(r"[0-9]", word) for word in model)
+                or (2 <= len(model) <= 3 and model[0].casefold() in DEVICE_BRANDS
+                    and all(word[0].isupper() for word in model[1:]))
+            )
         ):
             return DEVICE_VALUE.validate_python(span.text)
     return None

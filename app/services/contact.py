@@ -2,6 +2,7 @@ import re
 from dataclasses import dataclass
 
 from app.services.phone import _IN_TEXT, mentions_phone_correction, normalize_phone
+from app.services.source_text import DRAFT_ITEM_END
 
 CONTACT = re.compile(
     r"\b(?:контакт(?:ный\s+номер)?|номер\s+телефона|телефон|мобильный|"
@@ -24,7 +25,7 @@ WITHHELD = re.compile(
     r"\s+(?:(?:мой|моему|старый|старому|прошлый|прежнему|этот|этому)\s+)?"
     r"(?:номер(?:у|а)?|телефон(?:у|а)?|контакт(?:у|а)?)\b", re.I
 )
-BOUNDARY = re.compile(r"[.!?;\n]")
+BOUNDARY = re.compile(DRAFT_ITEM_END, re.I)
 INVALID_CONTACT = re.compile(r"^\s*(?:[:—=]\s*)?\+?\d", re.I)
 NOT_CONTACT = re.compile(
     r"\b(?:модел\w*|смартфон|сломал\w*|ремонт\w*|чинить|устройство|работает|"

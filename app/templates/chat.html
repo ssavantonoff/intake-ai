@@ -4,7 +4,7 @@
 
 {% block content %}
     <h1>Клиентский чат</h1>
-    <p>Расскажите, с чем нужна помощь, или заполните заявку вручную.</p>
+    <p>Расскажите, с чем нужна помощь.</p>
     <section id="intake-chat"
              data-history="{{ url_for('chat_history') }}"
              data-message="{{ url_for('chat_message') }}"
@@ -21,8 +21,9 @@
             <button type="submit" disabled>Отправить</button>
             <button type="button" data-chat-cancel hidden disabled>Отменить обработку</button>
             <button type="button" data-chat-reset disabled>Новый диалог</button>
+            <button type="button" data-chat-manual hidden disabled>Заполнить вручную</button>
         </form>
-        <form data-draft-form aria-labelledby="draft-title">
+        <form data-draft-form aria-labelledby="draft-title" hidden>
             <h2 id="draft-title">Предварительная заявка</h2>
             <p data-draft-status role="status">Заполните все поля, кроме срочности.</p>
             <fieldset disabled>

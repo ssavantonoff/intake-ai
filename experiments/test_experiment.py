@@ -196,3 +196,33 @@ def test_shared_raw_criteria_accept_history_and_normalization_for_either_prompt(
     result = evaluate(superseded, STAGE_42["A2"], content, compare_a2=True)
     assert not result["raw_a2_criteria"]["fields"]["device"]["correct"]
     assert result["after_a2_validation"]["fields"]["device"]["actual"] is None
+
+
+def test_control_a_uses_original_payload_and_current_server_check(tmp_path):
+    case = SUITES["compare"][0]
+    settings = Settings(_env_file=None, ollama_model=MODEL)
+    expected_request = build_payload(settings, case, VARIANTS["A"])
+    model_output = {"topic": "service", "category": {"value": "diagnostics"}}
+
+    def respond(request):
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": MODEL}]})
+        if request.url.path == "/api/version":
+            return httpx.Response(200, json={"version": "test"})
+        assert json.loads(request.content) == expected_request
+        return httpx.Response(200, json={"message": {"content": json.dumps(model_output)}})
+
+    output = tmp_path / "a-current.json"
+    assert run(
+        ["--variant", "A-current", "--scenario", case.id, "--output", str(output)],
+        transport=httpx.MockTransport(respond),
+    ) == 0
+    report = json.loads(output.read_text())
+    assert report["variants"] == ["A-current"] and report["format_version"] == 3
+    assert "A-current" in report["summary_shared_validation"]
+    a = json.loads(json.dumps(evaluate(case, VARIANTS["A"], json.dumps(model_output), compare_a2=True)))
+    row = report["trials"][0]
+    assert a["after_validation"]["fields"]["category"]["actual"] is None
+    assert row["raw"] == a["raw"]
+    assert row["after_validation"] == row["after_a2_validation"] == a["after_a2_validation"]
+    assert row["after_validation"]["fields"]["category"]["actual"] == "diagnostics"

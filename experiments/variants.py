@@ -58,6 +58,7 @@ class Variant:
     id: str
     system: str | None = None
     compact: bool = False
+    current_validation: bool = False
 
 
 VARIANTS = {
@@ -70,7 +71,9 @@ VARIANTS = {
 }
 
 
-STAGE_42 = {"A": VARIANTS["A"], "A2": Variant("A2", A2_PROMPT)}
+STAGE_42 = {"A": VARIANTS["A"], "A2": Variant("A2", A2_PROMPT, current_validation=True)}
+CONTROL_A_CURRENT = Variant("A-current", current_validation=True)
+SELECTABLE = VARIANTS | STAGE_42 | {CONTROL_A_CURRENT.id: CONTROL_A_CURRENT}
 
 
 def build_payload(settings: Settings, scenario: Scenario, variant: Variant) -> dict:

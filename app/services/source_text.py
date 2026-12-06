@@ -3,6 +3,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 
+# A comma inside a value stays literal. A comma before another labelled field starts a new item.
+DRAFT_FIELD_LABEL = (
+    r"(?:имя|телефон|номер\s+телефона|контакт(?:ный\s+номер)?|"
+    r"устройство|модель|марка|описание|обстоятельства|симптомы|категория|цель|приоритет|срочность)\s*[:—]"
+)
+DRAFT_ITEM_END = rf"[.!?;\n]|,(?=\s*{DRAFT_FIELD_LABEL})"
+
+
 @dataclass(frozen=True)
 class SourceSpan:
     turn: int

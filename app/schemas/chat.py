@@ -46,6 +46,7 @@ class ChatMessageRead(MessageCreate):
 
 
 class ChatDraftPreview(BaseModel):
+    conversation_id: UUID4
     fields: TicketDraft
     revision: int
     missing_fields: list[str]

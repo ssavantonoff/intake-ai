@@ -13,7 +13,7 @@ from app.config import Settings
 
 from .evaluate import evaluate, paired_results, summarize
 from .scenarios import SUITES, Scenario
-from .variants import STAGE_42, VARIANTS, Variant, build_payload
+from .variants import SELECTABLE, STAGE_42, VARIANTS, Variant, build_payload
 
 MODEL = "qwen3.5:9b-q4_K_M"
 DEFAULT_OUTPUT = Path(__file__).parent / "reports"
@@ -22,7 +22,7 @@ DEFAULT_OUTPUT = Path(__file__).parent / "reports"
 def _arguments(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Сравнение инструкций Intake AI на локальной Ollama")
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--variant", choices=VARIANTS | STAGE_42, help="запустить один вариант")
+    selection.add_argument("--variant", choices=SELECTABLE, help="запустить один вариант")
     selection.add_argument("--compare-a2", action="store_true", help="сравнить A и A2 на основном наборе")
     parser.add_argument("--split", choices=SUITES, default="compare", help="compare или контрольный holdout")
     parser.add_argument("--scenario", help="ID одного сценария внутри выбранного набора")
@@ -113,8 +113,8 @@ def run(argv: list[str] | None = None, *, transport: httpx.BaseTransport | None 
 
     variants = list(STAGE_42.values()) if args.compare_a2 else list(VARIANTS.values())
     if args.variant:
-        variants = [(VARIANTS | STAGE_42)[args.variant]]
-    compare_a2 = args.compare_a2 or args.variant == "A2"
+        variants = [SELECTABLE[args.variant]]
+    compare_a2 = args.compare_a2 or any(variant.current_validation for variant in variants)
     now = datetime.now(timezone.utc)
     path = args.output or (DEFAULT_OUTPUT / f"{args.split}-{now.strftime('%Y%m%dT%H%M%S%fZ')}.json")
     if path.exists():

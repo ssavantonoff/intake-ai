@@ -52,6 +52,7 @@ function bindIntakeChat(chat) {
     const send = form.querySelector('button[type="submit"]');
     const reset = form.querySelector('[data-chat-reset]');
     const cancel = form.querySelector('[data-chat-cancel]');
+    const manual = form.querySelector('[data-chat-manual]');
     const historyList = chat.querySelector('[data-history-list]');
     const status = chat.querySelector('[data-chat-status]');
     const error = chat.querySelector('[data-chat-error]');
@@ -66,6 +67,23 @@ function bindIntakeChat(chat) {
     let pending = false;
     let cancelling = false;
     let activeMessage = null;
+    const manualKey = 'intake-chat.manual-conversation';
+    let manualConversation = null;
+    try {
+        manualConversation = sessionStorage.getItem(manualKey);
+    } catch {
+        // The form still works if browser storage is disabled.
+    }
+
+    function openManualDraft() {
+        manualConversation = draft.conversation_id;
+        try {
+            sessionStorage.setItem(manualKey, manualConversation);
+        } catch {
+            // Keep the manual choice for the current page.
+        }
+        updateControls();
+    }
 
     function appendMessage(role, text) {
         const entry = document.createElement('li');
@@ -78,7 +96,7 @@ function bindIntakeChat(chat) {
     }
 
     function editedFields() {
-        if (!draft) return {};
+        if (!draft || draftForm.hidden) return {};
         return Object.fromEntries(Object.entries(draft.fields).flatMap(([name, value]) => {
             const edited = draftForm.elements[name].value.trim() || null;
             return edited === value ? [] : [[name, edited]];
@@ -86,15 +104,20 @@ function bindIntakeChat(chat) {
     }
 
     function updateControls() {
+        const ready = draft && !draft.processing && draft.missing_fields.length === 0;
+        const manualMode = draft && manualConversation === draft.conversation_id;
+        draftForm.hidden = completed || !(ready || manualMode);
         const dirty = Object.keys(editedFields()).length > 0;
         const busy = pending || cancelling;
         input.disabled = send.disabled = !csrfToken || completed || busy || dirty;
         reset.disabled = !csrfToken || busy;
         cancel.hidden = completed || !(activeMessage || draft?.processing);
         cancel.disabled = cancel.hidden || !csrfToken || cancelling || (pending && !activeMessage);
-        draftFields.disabled = !draft || busy || draft.processing;
-        saveDraft.disabled = !dirty || busy || draft?.processing;
-        confirmDraft.disabled = !draft || dirty || busy || draft.processing || draft.missing_fields.length > 0;
+        manual.hidden = !draft || completed || !draftForm.hidden || !cancel.hidden;
+        manual.disabled = manual.hidden || !csrfToken || busy;
+        draftFields.disabled = draftForm.hidden || busy || draft.processing;
+        saveDraft.disabled = draftForm.hidden || !dirty || busy || draft?.processing;
+        confirmDraft.disabled = draftForm.hidden || !ready || dirty || busy;
         if (draft) {
             if (dirty) draftStatus.textContent = 'Сохраните правки перед подтверждением или отправкой сообщения.';
             else if (draft.processing) draftStatus.textContent = 'Можно отменить обработку и заполнить заявку вручную.';
@@ -105,7 +128,6 @@ function bindIntakeChat(chat) {
 
     function renderDraft(preview) {
         draft = preview;
-        draftForm.hidden = completed;
         if (!draft) return;
         for (const [name, value] of Object.entries(draft.fields)) {
             draftForm.elements[name].value = value ?? '';
@@ -213,6 +235,7 @@ function bindIntakeChat(chat) {
             const preview = await readMutation(response);
             request?.controller.abort();
             renderDraft(preview);
+            openManualDraft();
         } catch (problem) {
             error.textContent = problem instanceof TypeError
                 ? 'Не удалось связаться с сервером.'
@@ -221,6 +244,12 @@ function bindIntakeChat(chat) {
             cancelling = false;
             updateControls();
         }
+    });
+
+    manual.addEventListener('click', () => {
+        if (manual.disabled) return;
+        openManualDraft();
+        draftForm.elements[draft.missing_fields[0] ?? 'customer_name'].focus();
     });
 
     draftForm.addEventListener('input', updateControls);

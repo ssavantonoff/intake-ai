@@ -46,3 +46,10 @@ async def test_chat_page_offers_cancel_processing_action(client: AsyncClient) ->
     html = (await client.get("/")).text
     assert "/api/chat/cancel" in html
     assert 'type="button" data-chat-cancel hidden disabled>Отменить обработку' in html
+
+
+async def test_chat_starts_with_hidden_draft_and_manual_entry(client: AsyncClient) -> None:
+    html = (await client.get("/")).content.decode("utf-8")
+    assert '<meta charset="utf-8">' in html
+    assert '<form data-draft-form aria-labelledby="draft-title" hidden>' in html
+    assert 'data-chat-manual hidden disabled>Заполнить вручную' in html

@@ -70,7 +70,7 @@ class Snapshot:
 
 
 def _draft_preview(
-    draft: TicketDraft, pending: frozenset[str], revision: int, *, processing: bool = False,
+    draft: TicketDraft, pending: frozenset[str], revision: int, conversation_id: str, *, processing: bool = False,
 ) -> ChatDraftPreview:
     fields = draft.model_copy(update={
         **dict.fromkeys(pending),
@@ -78,6 +78,7 @@ def _draft_preview(
         "priority": draft.priority or TicketPriority.UNSPECIFIED,
     })
     return ChatDraftPreview(
+        conversation_id=conversation_id,
         fields=fields,
         revision=revision,
         missing_fields=[field for field in REQUIRED if not getattr(fields, field)],
@@ -126,7 +127,8 @@ class ChatService:
             if conversation.state == ConversationState.COLLECTING:
                 snapshot = _snapshot(client, conversation)
                 preview = _draft_preview(
-                    snapshot.draft, snapshot.pending_fields, snapshot.revision, processing=snapshot.processing,
+                    snapshot.draft, snapshot.pending_fields, snapshot.revision, snapshot.conversation_id,
+                    processing=snapshot.processing,
                 )
             history = ChatHistory(
                 messages=[
@@ -153,7 +155,7 @@ class ChatService:
                 raise ChatConflict(CONFLICT)
             result = ChatHistory(
                 messages=[], state=new_conversation.state, csrf_token=client.csrf_token,
-                draft=_draft_preview(TicketDraft(), frozenset(), client.revision + 1),
+                draft=_draft_preview(TicketDraft(), frozenset(), client.revision + 1, new_conversation.id),
             )
         return result
 
@@ -211,7 +213,7 @@ class ChatService:
             if not self._advance(session, snapshot, snapshot.pending_fields):
                 raise ChatConflict(CONFLICT)
             self._update_draft(session, snapshot, {}, snapshot.pending_fields)
-            return _draft_preview(snapshot.draft, snapshot.pending_fields, revision + 1)
+            return _draft_preview(snapshot.draft, snapshot.pending_fields, revision + 1, snapshot.conversation_id)
 
     def edit_draft(
         self, token: str | None, csrf_token: str | None, revision: int, fields: EditableDraft,
@@ -241,7 +243,7 @@ class ChatService:
                 raise ChatConflict(CONFLICT)
             self._update_draft(session, snapshot, changes, pending)
             draft = snapshot.draft.model_copy(update=changes)
-            return _draft_preview(draft, pending, revision + 1)
+            return _draft_preview(draft, pending, revision + 1, snapshot.conversation_id)
 
     def confirm(self, token: str | None, csrf_token: str | None, revision: int) -> ChatReply:
         with self.sessions.begin() as session:
@@ -253,7 +255,7 @@ class ChatService:
             snapshot = _snapshot(client, conversation)
             if revision != snapshot.revision or snapshot.processing:
                 raise ChatConflict(CONFLICT)
-            preview = _draft_preview(snapshot.draft, snapshot.pending_fields, revision)
+            preview = _draft_preview(snapshot.draft, snapshot.pending_fields, revision, snapshot.conversation_id)
             if preview.missing_fields:
                 raise ChatDraftInvalid("Заполните обязательные поля заявки перед подтверждением.")
             data = TicketCreate.model_validate({
@@ -346,7 +348,7 @@ class ChatService:
 
     @staticmethod
     def _reply(snapshot: Snapshot, topic: str, draft: TicketDraft, pending: frozenset[str]) -> ChatReply:
-        preview = _draft_preview(draft, pending, snapshot.revision + 1)
+        preview = _draft_preview(draft, pending, snapshot.revision + 1, snapshot.conversation_id)
         message = OFF_TOPIC
         if topic == "service":
             missing = sorted(
