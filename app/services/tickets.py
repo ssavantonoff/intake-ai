@@ -40,6 +40,10 @@ class TicketService:
             raise TicketNotFound
         return ticket
 
+    def summary(self) -> dict[TicketStatus, int]:
+        counts = self.tickets.count_by_status()
+        return {status: counts.get(status, 0) for status in TicketStatus}
+
     def change_status(self, ticket_id: int, new_status: TicketStatus) -> Ticket:
         while True:
             ticket = self.get(ticket_id, refresh=True)

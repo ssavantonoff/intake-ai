@@ -159,6 +159,9 @@ async def test_dashboard_only_renders_for_authorized_employee(
     dashboard = await client.get("/dashboard")
     assert signed_in.status_code == dashboard.status_code == 200
     assert '<form id="logout-form"' in dashboard.text
+    assert f'class="staff-name">{employee["username"]}</span>' in dashboard.text
+    assert 'data-summary-url="http://testserver/api/tickets/summary"' in dashboard.text
+    assert 'data-status-url="http://testserver/api/tickets/ticket-id/status"' in dashboard.text
     assert signed_in.json()["csrf_token"] in dashboard.text
     assert client.cookies[SESSION_COOKIE] not in dashboard.text
     assert dashboard.headers["cache-control"] == "no-store"

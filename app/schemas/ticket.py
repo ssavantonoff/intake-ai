@@ -48,6 +48,7 @@ class TicketListQuery(BaseModel):
     category: TicketCategory | None = None
     priority: TicketPriority | None = None
     search: str | None = None
+    search_in_description: bool = True
     limit: int = Field(default=20, ge=1, le=100)
     offset: int = Field(default=0, ge=0, le=2**63 - 1)
 

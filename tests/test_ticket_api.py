@@ -55,6 +55,7 @@ async def test_ticket_routes_require_employee_even_with_anonymous_session(
     client: AsyncClient, login_csrf: str, ticket_id: int
 ) -> None:
     assert (await client.get("/api/tickets")).status_code == 401
+    assert (await client.get("/api/tickets/summary")).status_code == 401
     assert (await client.get(f"/api/tickets/{ticket_id}")).status_code == 401
     changed = await client.patch(
         f"/api/tickets/{ticket_id}/status", json={"status": "in_progress"},
@@ -116,6 +117,37 @@ async def test_ticket_search_supports_cyrillic_and_literal_symbols(
 
     missing = await client.get("/api/tickets", params={"search": "ничего"})
     assert missing.json() == {"items": [], "total": 0, "limit": 20, "offset": 0}
+
+
+async def test_staff_search_limits_matching_to_client_and_device(
+    client: AsyncClient, employee_csrf: str, ticket_records: dict[str, int],
+) -> None:
+    filters = {"search_in_description": "false", "status": "new", "category": "diagnostics", "priority": "high"}
+    for term in ("СЕРГЕёВ", "000-0042", "планшет север"):
+        page = await client.get("/api/tickets", params={**filters, "search": term, "limit": 1})
+        assert page.status_code == 200 and page.json()["total"] == 1
+        assert [item["id"] for item in page.json()["items"]] == [ticket_records["match"]]
+    description_only = await client.get("/api/tickets", params={**filters, "search": "яркость"})
+    assert description_only.json()["total"] == 0
+
+
+async def test_summary_is_global_and_reflects_a_status_change(
+    client: AsyncClient, employee_csrf: str, ticket_records: dict[str, int],
+) -> None:
+    summary = await client.get("/api/tickets/summary")
+    assert summary.status_code == 200 and summary.headers["cache-control"] == "no-store"
+    assert summary.json() == {"new": 2, "in_progress": 1, "completed": 0, "cancelled": 0}
+
+    page = await client.get("/api/tickets", params={"status": "in_progress", "limit": 1})
+    assert page.json()["total"] == 1
+    updated = await client.patch(
+        f"/api/tickets/{ticket_records['newest']}/status",
+        headers={CSRF_HEADER: employee_csrf}, json={"status": "completed"},
+    )
+    assert updated.status_code == 200
+    assert (await client.get("/api/tickets/summary")).json() == {
+        "new": 2, "in_progress": 0, "completed": 1, "cancelled": 0,
+    }
 
 
 @pytest.mark.parametrize("params", [{"limit": 101}, {"limit": 0}, {"offset": -1}, {"status": "bad"}])
