@@ -1,20 +1,23 @@
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hmac import compare_digest
 
 from pydantic import ValidationError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 
 from app.ai.provider import (
     AIInvalidResponse, AIProvider, AIRequestRejected, AITimeout, AIUnavailable, ChatTurn, Extraction,
 )
-from app.models import ClientChatSession
-from app.models.enums import ConversationState, MessageRole
+from app.models import ClientChatSession, Conversation
+from app.models.enums import ConversationState, MessageRole, TicketPriority
 from app.repositories.chat_sessions import ChatSessionRepository
 from app.repositories.conversations import ConversationRepository
 from app.repositories.tickets import TicketRepository
-from app.schemas.chat import ChatHistory, ChatMessageRead, ChatReply, MessageCreate
+from app.schemas.chat import (
+    ChatDraftPreview, ChatHistory, ChatMessageRead, ChatReply, EditableDraft, MessageCreate,
+)
 from app.schemas.ticket import TicketCreate, TicketDraft
 from app.security import generate_token, hash_session_token
 from app.services.grounding import (
@@ -24,6 +27,8 @@ from app.services.phone import normalize_phone
 
 PENDING_KEY = "_pending_fields"
 ASKED_KEY = "_asked_questions"
+PROCESSING_KEY = "_processing_message"
+REVIEW = "Проверьте данные заявки. Их можно исправить перед подтверждением."
 CONFLICT = "Диалог изменился в другом запросе. Обновите историю и попробуйте снова."
 INSTRUCTION_OVERRIDE = re.compile(
     r"(?:игнорируй(?:те)?|забудь(?:те)?|отмени(?:те)?)\s+"
@@ -43,6 +48,10 @@ class ChatConflict(Exception):
     pass
 
 
+class ChatDraftInvalid(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class Snapshot:
     token_hash: str
@@ -53,10 +62,41 @@ class Snapshot:
     history: tuple[ChatTurn, ...]
     pending: frozenset[str] = frozenset()
     asked: frozenset[str] = frozenset()
+    processing: bool = False
 
     @property
     def pending_fields(self) -> frozenset[str]:
         return self.pending | ({"phone"} if self.phone_needs_correction else set())
+
+
+def _draft_preview(
+    draft: TicketDraft, pending: frozenset[str], revision: int, *, processing: bool = False,
+) -> ChatDraftPreview:
+    fields = draft.model_copy(update={
+        **dict.fromkeys(pending),
+        "phone": None if "phone" in pending else normalize_phone(draft.phone or ""),
+        "priority": draft.priority or TicketPriority.UNSPECIFIED,
+    })
+    return ChatDraftPreview(
+        fields=fields,
+        revision=revision,
+        missing_fields=[field for field in REQUIRED if not getattr(fields, field)],
+        processing=processing,
+    )
+
+
+def _snapshot(client: ClientChatSession, conversation: Conversation, history: tuple[ChatTurn, ...] = ()) -> Snapshot:
+    return Snapshot(
+        token_hash=client.token_hash,
+        conversation_id=conversation.id,
+        revision=client.revision,
+        phone_needs_correction=client.phone_needs_correction,
+        draft=TicketDraft.model_validate(conversation.draft_data),
+        pending=frozenset(conversation.draft_data.get(PENDING_KEY, ())) & set(REQUIRED),
+        asked=frozenset(conversation.draft_data.get(ASKED_KEY, ())),
+        processing=bool(conversation.draft_data.get(PROCESSING_KEY)),
+        history=history,
+    )
 
 
 class ChatService:
@@ -82,6 +122,12 @@ class ChatService:
                 conversation = conversations.get_by_id(client.conversation_id)
 
             ticket = TicketRepository(session).get_by_conversation_id(conversation.id)
+            preview = None
+            if conversation.state == ConversationState.COLLECTING:
+                snapshot = _snapshot(client, conversation)
+                preview = _draft_preview(
+                    snapshot.draft, snapshot.pending_fields, snapshot.revision, processing=snapshot.processing,
+                )
             history = ChatHistory(
                 messages=[
                     ChatMessageRead.model_validate(message)
@@ -90,6 +136,7 @@ class ChatService:
                 state=conversation.state,
                 ticket_id=ticket.id if ticket is not None else None,
                 csrf_token=client.csrf_token,
+                draft=preview,
             )
         return history, issued
 
@@ -104,25 +151,126 @@ class ChatService:
                 next_conversation_id=new_conversation.id,
             ):
                 raise ChatConflict(CONFLICT)
-            result = ChatHistory(messages=[], state=new_conversation.state, csrf_token=client.csrf_token)
+            result = ChatHistory(
+                messages=[], state=new_conversation.state, csrf_token=client.csrf_token,
+                draft=_draft_preview(TicketDraft(), frozenset(), client.revision + 1),
+            )
         return result
 
     async def send(self, token: str | None, csrf_token: str | None, message: str) -> ChatReply:
-        snapshot = await run_in_threadpool(self._snapshot, token, csrf_token)
-        if INSTRUCTION_OVERRIDE.search(message):
-            extraction = Extraction(topic="instruction")
-        else:
-            usable_draft = snapshot.draft.model_copy(update=dict.fromkeys(snapshot.pending_fields))
-            try:
+        blocked = bool(INSTRUCTION_OVERRIDE.search(message))
+        snapshot = await run_in_threadpool(self._begin_message, token, csrf_token, message, blocked)
+        try:
+            if blocked:
+                extraction = Extraction(topic="instruction")
+            else:
+                usable_draft = snapshot.draft.model_copy(update=dict.fromkeys(snapshot.pending_fields))
                 result = await self.provider.extract(message, history=snapshot.history, draft=usable_draft)
                 extraction = Extraction.from_model_output(result)
-            except (AIInvalidResponse, AIRequestRejected, AITimeout, AIUnavailable, ValidationError) as error:
-                await run_in_threadpool(self._remember_withdrawals, snapshot, message)
-                if isinstance(error, ValidationError):
-                    raise AIInvalidResponse from None
-                raise
+            return await run_in_threadpool(self._save, snapshot, message, extraction)
+        except (AIInvalidResponse, AIRequestRejected, AITimeout, AIUnavailable, ValidationError, SQLAlchemyError) as error:
+            await run_in_threadpool(self._finish_failed_message, snapshot)
+            if isinstance(error, ValidationError):
+                raise AIInvalidResponse from None
+            raise
 
-        return await run_in_threadpool(self._save, snapshot, message, extraction)
+    def _begin_message(self, token: str | None, csrf_token: str | None, message: str, blocked: bool) -> Snapshot:
+        with self.sessions.begin() as session:
+            client = self._authorize(session, token, csrf_token)
+            conversations = ConversationRepository(session)
+            conversation = conversations.get_by_id(client.conversation_id)
+            if conversation.state == ConversationState.COMPLETED:
+                raise ChatConflict("Диалог завершён. Начните новый для следующего обращения.")
+            snapshot = _snapshot(client, conversation, tuple(
+                ChatTurn(item.role, item.content) for item in conversations.recent_messages(conversation.id, 12)
+            ))
+            pending = snapshot.pending_fields
+            if not blocked:
+                pending |= correction_fields(message, snapshot.draft)
+            if not self._advance(session, snapshot, pending):
+                raise ChatConflict(CONFLICT)
+            self._update_draft(session, snapshot, {}, pending, processing=True)
+            return replace(
+                snapshot, revision=snapshot.revision + 1, processing=True,
+                pending=pending - {"phone"}, phone_needs_correction="phone" in pending,
+            )
+
+    def _finish_failed_message(self, snapshot: Snapshot) -> None:
+        with self.sessions.begin() as session:
+            if self._advance(session, snapshot, snapshot.pending_fields):
+                self._update_draft(session, snapshot, {}, snapshot.pending_fields)
+
+    def edit_draft(
+        self, token: str | None, csrf_token: str | None, revision: int, fields: EditableDraft,
+    ) -> ChatDraftPreview:
+        changes = fields.model_dump(exclude_unset=True)
+        if not changes:
+            raise ChatDraftInvalid("Укажите хотя бы одно поле для изменения.")
+        if changes.get("phone") is not None:
+            phone = normalize_phone(changes["phone"])
+            if not phone:
+                raise ChatDraftInvalid("Укажите корректный контактный телефон.")
+            changes["phone"] = phone
+        if "priority" in changes and changes["priority"] is None:
+            changes["priority"] = TicketPriority.UNSPECIFIED
+        with self.sessions.begin() as session:
+            client = self._authorize(session, token, csrf_token)
+            conversations = ConversationRepository(session)
+            conversation = conversations.get_by_id(client.conversation_id)
+            snapshot = _snapshot(client, conversation)
+            if conversation.state != ConversationState.COLLECTING or revision != snapshot.revision or snapshot.processing:
+                raise ChatConflict(CONFLICT)
+            # Clearing a required field is an explicit withdrawal of its old value.
+            pending = (snapshot.pending_fields - changes.keys()) | {
+                key for key in REQUIRED if key in changes and changes[key] is None
+            }
+            if not self._advance(session, snapshot, pending):
+                raise ChatConflict(CONFLICT)
+            self._update_draft(session, snapshot, changes, pending)
+            draft = snapshot.draft.model_copy(update=changes)
+            return _draft_preview(draft, pending, revision + 1)
+
+    def confirm(self, token: str | None, csrf_token: str | None, revision: int) -> ChatReply:
+        with self.sessions.begin() as session:
+            client = self._authorize(session, token, csrf_token)
+            conversations = ConversationRepository(session)
+            conversation = conversations.get_by_id(client.conversation_id)
+            if conversation.state == ConversationState.COMPLETED:
+                return self._confirmed_retry(session, client, revision)
+            snapshot = _snapshot(client, conversation)
+            if revision != snapshot.revision or snapshot.processing:
+                raise ChatConflict(CONFLICT)
+            preview = _draft_preview(snapshot.draft, snapshot.pending_fields, revision)
+            if preview.missing_fields:
+                raise ChatDraftInvalid("Заполните обязательные поля заявки перед подтверждением.")
+            data = TicketCreate.model_validate({
+                **preview.fields.model_dump(), "conversation_id": snapshot.conversation_id,
+            })
+            if not self._advance(session, snapshot, snapshot.pending_fields):
+                # Another confirmation of this revision may already have committed.
+                session.expire_all()
+                return self._confirmed_retry(session, client, revision)
+            ticket = TicketRepository(session).create(data)
+            conversations.update_state(snapshot.conversation_id, ConversationState.COMPLETED)
+            reply = self._confirmation(ticket.customer_name, ticket.id)
+            conversations.add_message(snapshot.conversation_id, MessageCreate(role=MessageRole.ASSISTANT, content=reply.message))
+            return reply
+
+    def _confirmed_retry(self, session: Session, client: ClientChatSession, revision: int) -> ChatReply:
+        if client.revision == revision + 1:
+            ticket = TicketRepository(session).get_by_conversation_id(client.conversation_id)
+            if ticket is not None:
+                return self._confirmation(ticket.customer_name, ticket.id)
+        raise ChatConflict(CONFLICT)
+
+    @staticmethod
+    def _confirmation(name: str, ticket_id: int) -> ChatReply:
+        return ChatReply(
+            message=f"Спасибо, {name}! Ваша заявка №{ticket_id} принята. "
+                    "Сотрудник сервисного центра свяжется с вами по указанному номеру.",
+            state=ConversationState.COMPLETED,
+            ticket_id=ticket_id,
+        )
 
     def _authorize(self, session: Session, token: str | None, csrf_token: str | None) -> ClientChatSession:
         client = ChatSessionRepository(session).get(hash_session_token(token)) if token else None
@@ -131,40 +279,6 @@ class ChatService:
         ):
             raise ChatForbidden
         return client
-
-    def _snapshot(self, token: str | None, csrf_token: str | None) -> Snapshot:
-        with self.sessions() as session:
-            client = self._authorize(session, token, csrf_token)
-            conversations = ConversationRepository(session)
-            conversation = conversations.get_by_id(client.conversation_id)
-            if conversation.state == ConversationState.COMPLETED:
-                raise ChatConflict("Диалог завершён. Начните новый для следующего обращения.")
-            return Snapshot(
-                token_hash=client.token_hash,
-                conversation_id=conversation.id,
-                revision=client.revision,
-                phone_needs_correction=client.phone_needs_correction,
-                draft=TicketDraft.model_validate(conversation.draft_data),
-                pending=frozenset(conversation.draft_data.get(PENDING_KEY, ())) & set(REQUIRED),
-                asked=frozenset(conversation.draft_data.get(ASKED_KEY, ())),
-                history=tuple(
-                    ChatTurn(item.role, item.content)
-                    for item in conversations.recent_messages(conversation.id, 12)
-                ),
-            )
-
-    def _remember_withdrawals(self, snapshot: Snapshot, message: str) -> None:
-        pending = self._unverified_withdrawals(snapshot, message)
-        if pending == snapshot.pending_fields:
-            return
-        with self.sessions.begin() as session:
-            if not self._advance(session, snapshot, pending):
-                raise ChatConflict(CONFLICT)
-            self._update_draft(session, snapshot, {}, pending)
-
-    @staticmethod
-    def _unverified_withdrawals(snapshot: Snapshot, message: str) -> frozenset[str]:
-        return snapshot.pending_fields | correction_fields(message, snapshot.draft)
 
     @staticmethod
     def _advance(session: Session, snapshot: Snapshot, pending: frozenset[str]) -> bool:
@@ -177,8 +291,8 @@ class ChatService:
 
     @staticmethod
     def _update_draft(
-        session: Session, snapshot: Snapshot, changes: dict[str, str], pending: frozenset[str],
-        reply: str = "",
+        session: Session, snapshot: Snapshot, changes: dict[str, str | None], pending: frozenset[str],
+        reply: str = "", *, processing: bool = False,
     ) -> None:
         ordinary_pending = pending - {"phone"}
         metadata = {}
@@ -187,6 +301,8 @@ class ChatService:
         asked = snapshot.asked | asked_questions(reply)
         if asked != snapshot.asked:
             metadata[ASKED_KEY] = sorted(asked)
+        if processing != snapshot.processing:
+            metadata[PROCESSING_KEY] = True if processing else None
         if changes or metadata:
             ConversationRepository(session).update_draft(
                 snapshot.conversation_id, TicketDraft.model_validate(changes), metadata=metadata,
@@ -199,7 +315,7 @@ class ChatService:
             changes, pending = merge_grounded(snapshot.draft, snapshot.history, pending, message, extraction)
         elif not INSTRUCTION_OVERRIDE.search(message):
             # A mistaken topic classification cannot re-enable a clearly withdrawn value.
-            pending = self._unverified_withdrawals(snapshot, message)
+            pending |= correction_fields(message, snapshot.draft)
         draft = snapshot.draft.model_copy(update=changes)
 
         with self.sessions.begin() as session:
@@ -207,38 +323,22 @@ class ChatService:
                 raise ChatConflict(CONFLICT)
             conversations = ConversationRepository(session)
             conversations.add_message(snapshot.conversation_id, MessageCreate(role=MessageRole.USER, content=message))
-            reply_topic = "service" if pending - snapshot.pending_fields else extraction.topic
-            reply = self._reply(session, snapshot, reply_topic, draft, pending)
+            reply_topic = "service" if pending and not INSTRUCTION_OVERRIDE.search(message) else extraction.topic
+            reply = self._reply(snapshot, reply_topic, draft, pending)
             self._update_draft(session, snapshot, changes, pending, reply.message)
             conversations.add_message(
                 snapshot.conversation_id, MessageCreate(role=MessageRole.ASSISTANT, content=reply.message)
             )
         return reply
 
-    def _reply(
-        self, session: Session, snapshot: Snapshot, topic: str, draft: TicketDraft, pending: frozenset[str]
-    ) -> ChatReply:
-        if topic != "service":
-            return ChatReply(message=OFF_TOPIC, state=ConversationState.COLLECTING)
-
-        phone = normalize_phone(draft.phone or "")
-        missing = [
-            field for field in REQUIRED
-            if field in pending or not (phone if field == "phone" else getattr(draft, field))
-        ]
-        if missing:
-            missing.sort(key=lambda field: (field != "phone" or field not in pending, field not in pending))
-            question = next_questions(missing, snapshot.history, snapshot.asked)
-            return ChatReply(message=question, state=ConversationState.COLLECTING)
-
-        data = TicketCreate.model_validate({
-            **draft.model_dump(exclude_none=True), "conversation_id": snapshot.conversation_id, "phone": phone
-        })
-        ticket = TicketRepository(session).create(data)
-        ConversationRepository(session).update_state(snapshot.conversation_id, ConversationState.COMPLETED)
-        confirmation = (
-            f"Спасибо, {ticket.customer_name}! Ваша заявка №{ticket.id} принята. "
-            "Сотрудник сервисного центра свяжется с вами по указанному номеру."
-        )
-        return ChatReply(message=confirmation, state=ConversationState.COMPLETED, ticket_id=ticket.id)
-
+    @staticmethod
+    def _reply(snapshot: Snapshot, topic: str, draft: TicketDraft, pending: frozenset[str]) -> ChatReply:
+        preview = _draft_preview(draft, pending, snapshot.revision + 1)
+        message = OFF_TOPIC
+        if topic == "service":
+            missing = sorted(
+                preview.missing_fields,
+                key=lambda field: (field != "phone" or field not in pending, field not in pending),
+            )
+            message = next_questions(missing, snapshot.history, snapshot.asked) if missing else REVIEW
+        return ChatReply(message=message, state=ConversationState.COLLECTING, draft=preview)

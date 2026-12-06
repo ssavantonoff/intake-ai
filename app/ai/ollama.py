@@ -93,7 +93,7 @@ class OllamaProvider:
     async def extract(
         self, message: str, *, history: Sequence[ChatTurn], draft: TicketDraft
     ) -> Extraction:
-        payload = build_chat_payload(self.settings, message, history=history, draft=draft, system_prompt=A2_PROMPT)
+        payload = build_chat_payload(self.settings, message, history=history, draft=draft)
         try:
             async with asyncio.timeout(self.settings.ollama_timeout_seconds):
                 response = await self.client.post("/api/chat", json=payload)

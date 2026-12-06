@@ -24,6 +24,8 @@ pytestmark = pytest.mark.anyio
 HISTORY = "/api/chat/history"
 SEND = "/api/chat/message"
 RESET = "/api/chat/reset"
+DRAFT = "/api/chat/draft"
+CONFIRM = "/api/chat/confirm"
 FULL_MESSAGE = "Андрей, +7 (900) 000-00-01. Ноутбук Орбита треснул после падения. Нужен ремонт."
 
 
@@ -72,6 +74,22 @@ async def send(client: AsyncClient, token: str, message: str):
     return await client.post(SEND, json={"message": message}, headers={CSRF_HEADER: token})
 
 
+async def confirm(client: AsyncClient, token: str, revision: int):
+    return await client.post(CONFIRM, headers={CSRF_HEADER: token}, json={"revision": revision})
+
+
+async def confirm_preview(client: AsyncClient, token: str, response: Response):
+    assert response.status_code == 200
+    preview = response.json()
+    assert preview["state"] == "collecting" and preview["ticket_id"] is None
+    assert not preview["draft"]["missing_fields"], preview["draft"]
+    return await confirm(client, token, preview["draft"]["revision"])
+
+
+async def edit(client: AsyncClient, token: str, revision: int, fields: dict):
+    return await client.patch(DRAFT, headers={CSRF_HEADER: token}, json={"revision": revision, "fields": fields})
+
+
 def load_ticket(application: FastAPI, ticket_id: int) -> Ticket:
     with application.state.session_factory() as session:
         ticket = session.get(Ticket, ticket_id)
@@ -79,7 +97,7 @@ def load_ticket(application: FastAPI, ticket_id: int) -> Ticket:
         return ticket
 
 
-async def test_single_message_creates_ticket_with_saved_confirmation(
+async def test_full_message_creates_only_preview_until_confirmation(
     client: AsyncClient, application: FastAPI, ai: FakeProvider
 ) -> None:
     token = await bootstrap(client)
@@ -87,6 +105,14 @@ async def test_single_message_creates_ticket_with_saved_confirmation(
     response = await send(client, token, FULL_MESSAGE)
 
     assert response.status_code == 200
+    ready = response.json()
+    with application.state.session_factory() as session:
+        assert session.scalar(select(func.count(Ticket.id))) == 0
+    assert ready["draft"]["fields"] == {
+        "customer_name": "Андрей", "phone": "+79000000001", "device": "Ноутбук Орбита",
+        "description": "треснул после падения", "category": "repair", "priority": "unspecified",
+    }
+    response = await confirm_preview(client, token, response)
     body = response.json()
     ticket = load_ticket(application, body["ticket_id"])
     assert body["state"] == "completed" and f"№{ticket.id}" in body["message"]
@@ -100,7 +126,7 @@ async def test_single_message_creates_ticket_with_saved_confirmation(
     history = (await client.get(HISTORY)).json()
     assert history["ticket_id"] == ticket.id and history["state"] == "completed"
     assert [(row["role"], row["content"]) for row in history["messages"]] == [
-        ("user", FULL_MESSAGE), ("assistant", body["message"]),
+        ("user", FULL_MESSAGE), ("assistant", ready["message"]), ("assistant", body["message"]),
     ]
 
     replay = await send(client, token, "Поменяйте данные в заявке")
@@ -123,6 +149,7 @@ async def test_device_normalization_preserves_client_wording(
 
     response = await send(client, token, f"Андрей, +7 (900) 000-00-01. {sentence} Нужен ремонт.")
 
+    response = await confirm_preview(client, token, response)
     assert response.status_code == 200 and response.json()["state"] == "completed"
     ticket = load_ticket(application, response.json()["ticket_id"])
     assert ticket.device == wording
@@ -186,6 +213,7 @@ async def test_collects_and_corrects_fields_across_messages(
 
     response = await send(client, csrf, "Исправление: имя Виктория. 89000000002.")
     assert response.status_code == 200
+    response = await confirm_preview(client, csrf, response)
     ticket = load_ticket(application, response.json()["ticket_id"])
     assert ticket.customer_name == "Виктория" and ticket.phone == "+79000000002"
     assert ticket.device == "Планшет Север" and ticket.priority == "low"
@@ -212,6 +240,7 @@ async def test_empty_qwen_fields_preserve_saved_contact(
     assert (await send(client, csrf, "Андрей, контакт 9000000001")).status_code == 200
     result = await send(client, csrf, "Вчера уронил айфон 13, теперь экран полосит. Нужно починить до завтра")
 
+    result = await confirm_preview(client, csrf, result)
     assert result.status_code == 200 and result.json()["state"] == "completed"
     ticket = load_ticket(application, result.json()["ticket_id"])
     assert ticket.customer_name == "Андрей" and ticket.phone == "+79000000001"
@@ -294,6 +323,7 @@ async def test_urgency_is_saved_when_model_returns_unspecified_or_malformed_prio
         assert "category" not in draft
 
     completed = await send(client, csrf, "Ремонт")
+    completed = await confirm_preview(client, csrf, completed)
     assert completed.status_code == 200 and completed.json()["state"] == "completed"
     assert load_ticket(application, completed.json()["ticket_id"]).priority == "low"
 
@@ -309,6 +339,7 @@ async def test_server_sets_priority_for_single_message_ticket(
     csrf = await bootstrap(client)
     ai.responses.append(full_extraction())
     response = await send(client, csrf, f"{FULL_MESSAGE} {wording}")
+    response = await confirm_preview(client, csrf, response)
     assert response.status_code == 200 and response.json()["state"] == "completed"
     assert load_ticket(application, response.json()["ticket_id"]).priority == expected
 
@@ -328,6 +359,7 @@ async def test_urgent_correction_updates_draft_and_conflict_cannot_override_it(
     assert (await send(client, csrf, "Не срочно, но надо сделать до завтра.")).status_code == 200
 
     completed = await send(client, csrf, FULL_MESSAGE)
+    completed = await confirm_preview(client, csrf, completed)
     assert completed.status_code == 200 and completed.json()["state"] == "completed"
     assert load_ticket(application, completed.json()["ticket_id"]).priority == "high"
 
@@ -353,6 +385,7 @@ async def test_missing_description_prompts_for_reported_symptoms(
         assert "description" not in session.scalar(select(Conversation)).draft_data
 
     completed = await send(client, csrf, "После падения на экране появились полосы")
+    completed = await confirm_preview(client, csrf, completed)
     assert completed.status_code == 200
     assert load_ticket(application, completed.json()["ticket_id"]).description == (
         "После падения на экране появились полосы"
@@ -380,6 +413,7 @@ async def test_invalid_phone_correction_keeps_old_value_but_blocks_completion(
     response = await send(client, csrf, "Уточню номер через минуту")
     assert response.json()["ticket_id"] is None
     response = await send(client, csrf, "9000000002")
+    response = await confirm_preview(client, csrf, response)
     ticket = load_ticket(application, response.json()["ticket_id"])
     assert ticket.phone == "+79000000002"
 
@@ -408,6 +442,7 @@ async def test_unconfirmed_valid_phone_correction_blocks_ticket_until_verified(
 
     assert (await send(client, csrf, "Сейчас уточню")).json()["ticket_id"] is None
     confirmed = await send(client, csrf, "9000000003")
+    confirmed = await confirm_preview(client, csrf, confirmed)
     assert confirmed.status_code == 200 and confirmed.json()["state"] == "completed"
     assert load_ticket(application, confirmed.json()["ticket_id"]).phone == "+79000000003"
 
@@ -445,6 +480,7 @@ async def test_blank_phone_correction_stays_pending_until_verified(
     assert still_pending.status_code == 200 and still_pending.json()["ticket_id"] is None
     assert "Укажите контактный телефон" in still_pending.json()["message"]
     verified = await send(client, csrf, "9000000003")
+    verified = await confirm_preview(client, csrf, verified)
     assert verified.status_code == 200 and verified.json()["state"] == "completed"
     assert load_ticket(application, verified.json()["ticket_id"]).phone == "+79000000003"
 
@@ -476,6 +512,7 @@ async def test_missing_or_unproven_phone_change_keeps_ticket_open_and_saves_othe
         assert session.scalar(select(ClientChatSession)).phone_needs_correction
 
     verified = await send(client, csrf, "9000000003")
+    verified = await confirm_preview(client, csrf, verified)
     assert verified.status_code == 200 and verified.json()["state"] == "completed"
     assert load_ticket(application, verified.json()["ticket_id"]).phone == "+79000000003"
 
@@ -549,7 +586,9 @@ async def test_model_errors_keep_previous_history_and_never_create_ticket(
     assert response.status_code == code and "detail" in response.json()
     if isinstance(result, AIRequestRejected):
         assert "Ollama отклонила запрос" in response.json()["detail"]
-    assert (await client.get(HISTORY)).json() == before
+    after = (await client.get(HISTORY)).json()
+    assert after["draft"].pop("revision") > before["draft"].pop("revision")
+    assert after == before
     with application.state.session_factory() as session:
         assert session.scalar(select(Conversation)).draft_data == previous_draft
         assert session.scalar(select(func.count(Ticket.id))) == 0
@@ -569,6 +608,7 @@ async def test_csrf_cookie_isolation_and_reset_preserve_previous_ticket(
 
     ai.responses.append(full_extraction())
     response = await send(client, token, FULL_MESSAGE)
+    response = await confirm_preview(client, token, response)
     ticket_id = response.json()["ticket_id"]
     ticket = load_ticket(application, ticket_id)
     async with AsyncClient(transport=ASGITransport(app=application), base_url="http://testserver") as other:
@@ -586,7 +626,7 @@ async def test_csrf_cookie_isolation_and_reset_preserve_previous_ticket(
         stored = session.get(ClientChatSession, sha256(cookie.encode()).hexdigest())
         assert stored is not None and stored.conversation_id != ticket.conversation_id
         assert session.get(Ticket, ticket_id) is not None
-        assert session.scalar(select(func.count(Message.id)).where(Message.conversation_id == ticket.conversation_id)) == 2
+        assert session.scalar(select(func.count(Message.id)).where(Message.conversation_id == ticket.conversation_id)) == 3
 
 
 @pytest.mark.parametrize("data", [
@@ -614,17 +654,19 @@ class PausedProvider:
         self.expected = expected
         self.calls = 0
         self.started = asyncio.Event()
+        self.first_started = asyncio.Event()
         self.release = asyncio.Event()
 
     async def extract(self, message, *, history, draft):
         self.calls += 1
+        self.first_started.set()
         if self.calls == self.expected:
             self.started.set()
         await self.release.wait()
         return Extraction.model_validate(full_extraction())
 
 
-async def test_concurrent_requests_create_one_ticket_without_holding_db_during_ai(
+async def test_concurrent_messages_keep_latest_preview_without_holding_db_during_ai(
     client: AsyncClient, application: FastAPI
 ) -> None:
     token = await bootstrap(client)
@@ -633,6 +675,7 @@ async def test_concurrent_requests_create_one_ticket_without_holding_db_during_a
     async with asyncio.timeout(5):
         async with asyncio.TaskGroup() as tasks:
             first = tasks.create_task(send(client, token, FULL_MESSAGE))
+            await provider.first_started.wait()
             second = tasks.create_task(send(client, token, FULL_MESSAGE))
             await provider.started.wait()
             assert application.state.engine.pool.checkedout() == 0
@@ -640,7 +683,7 @@ async def test_concurrent_requests_create_one_ticket_without_holding_db_during_a
 
     assert sorted([first.result().status_code, second.result().status_code]) == [200, 409]
     with application.state.session_factory() as session:
-        assert session.scalar(select(func.count(Ticket.id))) == 1
+        assert session.scalar(select(func.count(Ticket.id))) == 0
         assert session.scalar(select(func.count(Message.id))) == 2
 
 
@@ -667,9 +710,10 @@ async def test_db_failure_rolls_back_ticket_completion_and_messages(
 ) -> None:
     token = await bootstrap(client)
     ai.responses.extend([
-        {"topic": "service", "device": field("Ноутбук Орбита")}, full_extraction(), full_extraction(),
+        full_extraction(),
     ])
-    assert (await send(client, token, "Ноутбук Орбита")).status_code == 200
+    preview = (await send(client, token, FULL_MESSAGE)).json()["draft"]
+    assert preview["missing_fields"] == []
     before = (await client.get(HISTORY)).json()
     original = ConversationRepository.add_message
 
@@ -683,13 +727,13 @@ async def test_db_failure_rolls_back_ticket_completion_and_messages(
 
     with monkeypatch.context() as patch:
         patch.setattr(ConversationRepository, "add_message", fail_assistant)
-        assert (await send(client, token, FULL_MESSAGE)).status_code == 503
+        assert (await confirm(client, token, preview["revision"])).status_code == 503
     assert (await client.get(HISTORY)).json() == before
     with application.state.session_factory() as session:
         assert session.scalar(select(func.count(Ticket.id))) == 0
         assert session.scalar(select(Conversation)).draft_data == previous_draft
 
-    response = await send(client, token, FULL_MESSAGE)
+    response = await confirm(client, token, preview["revision"])
     assert response.status_code == 200 and response.json()["state"] == "completed"
 
 
@@ -721,6 +765,7 @@ async def test_failed_model_cannot_leave_withdrawn_device_eligible_for_ticket(
         assert session.scalar(select(Conversation)).draft_data["_pending_fields"] == ["device"]
 
     final = await send(client, token, "Диктофон Вектор.")
+    final = await confirm_preview(client, token, final)
     assert final.json()["state"] == "completed"
     ticket = load_ticket(application, final.json()["ticket_id"])
     assert ticket.device == "Диктофон Вектор" and ticket.phone == "+79010000121"
@@ -752,6 +797,7 @@ async def test_category_clarification_is_neutral_and_the_question_does_not_repea
     assert replies[0] == "Какой помощи вы ждёте от сервисного центра?" and replies[2].count("?") == 0
 
     final = await send(client, token, "Консультация.")
+    final = await confirm_preview(client, token, final)
     assert final.json()["state"] == "completed"
     assert load_ticket(application, final.json()["ticket_id"]).category == "consultation"
 
@@ -792,6 +838,7 @@ async def test_withdrawal_survives_omitted_model_field(
     with application.state.session_factory() as session:
         assert session.scalar(select(func.count(Ticket.id))) == 0
     done = await send(client, token, replacement)
+    done = await confirm_preview(client, token, done)
     assert done.status_code == 200 and done.json()["state"] == "completed", done.json()
     assert getattr(load_ticket(application, done.json()["ticket_id"]), key) == expected
 
@@ -822,6 +869,7 @@ async def test_natural_requests_and_neutral_followup(
     if intent is None:
         assert final.json()["ticket_id"] is None
     else:
+        final = await confirm_preview(client, token, final)
         ticket = load_ticket(application, final.json()["ticket_id"])
         assert ticket.category == intent and ticket.description == utterance
 
@@ -843,4 +891,171 @@ async def test_question_does_not_repeat_after_history_window_and_chat_recovers(
     assert "Напишите тип и модель" in replies[0]
     assert all("устройство" not in answer and "модель" not in answer for answer in replies[1:])
     final = await send(client, token, "Диктофон Вектор.")
+    final = await confirm_preview(client, token, final)
     assert load_ticket(application, final.json()["ticket_id"]).device == "Диктофон Вектор"
+
+
+async def test_manual_edit_every_field_and_confirm_only_latest_preview(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider,
+) -> None:
+    token = await bootstrap(client)
+    ai.responses.append(full_extraction())
+    first = (await send(client, token, FULL_MESSAGE)).json()["draft"]
+    preview = first
+    changes = {
+        "customer_name": "  Дина  ",
+        "phone": "8 (901) 000-01-21",
+        "device": "Принтер Линия",
+        "description": "На печати появились белые полосы.",
+        "category": "diagnostics",
+        "priority": "high",
+    }
+    expected = {**changes, "customer_name": "Дина", "phone": "+79010000121"}
+    for key, value in changes.items():
+        updated = await edit(client, token, preview["revision"], {key: value})
+        assert updated.status_code == 200 and updated.headers["cache-control"] == "no-store"
+        assert updated.json()["fields"] == {**preview["fields"], key: expected[key]}
+        assert (await confirm(client, token, preview["revision"])).status_code == 409
+        preview = updated.json()
+
+    assert (await client.get(HISTORY)).json()["draft"] == preview
+    with application.state.session_factory() as session:
+        assert session.scalar(select(func.count(Ticket.id))) == 0
+    reply = await confirm(client, token, preview["revision"])
+    assert reply.status_code == 200
+    ticket = load_ticket(application, reply.json()["ticket_id"])
+    assert {key: getattr(ticket, key) for key in changes} == expected
+    assert (await edit(client, token, preview["revision"] + 1, {"device": "Другой"})).status_code == 409
+    assert len(ai.calls) == 1
+
+
+@pytest.mark.parametrize("changes", [
+    {},
+    {"phone": "12345"},
+    {"customer_name": "   "},
+    {"device": "у" * 201},
+    {"description": "у" * 5001},
+    {"category": "spoofed"},
+    {"priority": "asap"},
+    {"status": "completed"},
+])
+async def test_invalid_manual_edits_keep_incomplete_preview_unchanged(client: AsyncClient, changes: dict) -> None:
+    token = await bootstrap(client)
+    original = (await client.get(HISTORY)).json()["draft"]
+    denied = await edit(client, token, original["revision"], changes)
+    assert denied.status_code == 422
+    assert (await confirm(client, token, original["revision"])).status_code == 422
+    assert (await client.get(HISTORY)).json()["draft"] == original
+
+
+async def test_double_confirmation_creates_exactly_one_ticket_and_message(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider,
+) -> None:
+    token = await bootstrap(client)
+    ai.responses.append(full_extraction())
+    preview = (await send(client, token, FULL_MESSAGE)).json()["draft"]
+    first, second = await asyncio.gather(
+        confirm(client, token, preview["revision"]),
+        confirm(client, token, preview["revision"]),
+    )
+    assert first.status_code == second.status_code == 200
+    assert first.json() == second.json() == (await confirm(client, token, preview["revision"])).json()
+    with application.state.session_factory() as session:
+        assert session.scalar(select(func.count(Ticket.id))) == 1
+        assert session.scalar(select(func.count(Message.id))) == 3
+
+
+async def test_pending_chat_correction_invalidates_preview_before_model_returns(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider,
+) -> None:
+    token = await bootstrap(client)
+    ai.responses.append(full_extraction())
+    old = (await send(client, token, FULL_MESSAGE)).json()["draft"]
+    provider = PausedProvider(expected=1)
+    application.state.ai_provider = provider
+    async with asyncio.timeout(5):
+        async with asyncio.TaskGroup() as tasks:
+            extracting = tasks.create_task(send(client, token, "Старый телефон не используйте."))
+            await provider.started.wait()
+            assert (await confirm(client, token, old["revision"])).status_code == 409
+            processing = (await client.get(HISTORY)).json()["draft"]
+            assert processing["processing"] and processing["fields"]["phone"] is None
+            assert (await confirm(client, token, processing["revision"])).status_code == 409
+            assert (await edit(client, token, processing["revision"], {"phone": "9000000006"})).status_code == 409
+            provider.release.set()
+
+    assert extracting.result().status_code == 200
+    invalidated = extracting.result().json()["draft"]
+    assert invalidated["missing_fields"] == ["phone"] and not invalidated["processing"]
+    assert (await confirm(client, token, invalidated["revision"])).status_code == 422
+    updated = await edit(client, token, invalidated["revision"], {"phone": "9000000006"})
+    assert updated.status_code == 200
+    ready = await confirm(client, token, updated.json()["revision"])
+    assert ready.status_code == 200
+    assert load_ticket(application, ready.json()["ticket_id"]).phone == "+79000000006"
+
+
+async def test_manual_completion_after_ollama_failure_withdraws_stale_value(
+    client: AsyncClient, application: FastAPI, ai: FakeProvider,
+) -> None:
+    token = await bootstrap(client)
+    ai.responses.extend([full_extraction(), AIUnavailable()])
+    old = (await send(client, token, FULL_MESSAGE)).json()["draft"]
+    assert (await send(client, token, "Предыдущее описание ошибочное.")).status_code == 503
+    current = (await client.get(HISTORY)).json()["draft"]
+    assert not current["processing"] and current["missing_fields"] == ["description"]
+    assert current["fields"]["description"] is None
+    assert (await confirm(client, token, old["revision"])).status_code == 409
+    assert (await confirm(client, token, current["revision"])).status_code == 422
+    filled = await edit(client, token, current["revision"], {"description": "Хочу проверить работу аккумулятора."})
+    assert filled.status_code == 200
+    ready = await confirm(client, token, filled.json()["revision"])
+    assert ready.status_code == 200
+    assert load_ticket(application, ready.json()["ticket_id"]).description == "Хочу проверить работу аккумулятора."
+    assert len(ai.calls) == 2
+
+
+async def test_can_fill_entire_draft_without_a_chat_message(client: AsyncClient, application: FastAPI, ai: FakeProvider):
+    token = await bootstrap(client)
+    start = (await client.get(HISTORY)).json()["draft"]
+    response = await edit(client, token, start["revision"], {
+        "customer_name": "Вера",
+        "phone": "9010000101",
+        "device": "Проектор",
+        "description": "Хочу узнать условия установки.",
+        "category": "consultation",
+        "priority": None,
+    })
+    assert response.status_code == 200
+    review = response.json()
+    assert review["missing_fields"] == [] and review["fields"]["priority"] == "unspecified"
+    done = await confirm(client, token, review["revision"])
+    assert done.status_code == 200 and not ai.calls
+    assert load_ticket(application, done.json()["ticket_id"]).category == "consultation"
+
+
+async def test_draft_and_confirm_require_csrf_and_current_conversation(client: AsyncClient, ai: FakeProvider):
+    token = await bootstrap(client)
+    ai.responses.append(full_extraction())
+    preview = (await send(client, token, FULL_MESSAGE)).json()["draft"]
+    revision = preview["revision"]
+    assert (await client.patch(DRAFT, json={"revision": revision, "fields": {"device": "Проектор"}})).status_code == 403
+    cross_site = await client.post(CONFIRM, headers={CSRF_HEADER: token, "Origin": "https://elsewhere.test"},
+                                   json={"revision": revision})
+    assert cross_site.status_code == 403
+    injected = await client.post(CONFIRM, headers={CSRF_HEADER: token}, json={"revision": revision, "fields": {}})
+    assert injected.status_code == 422
+    assert (await client.post(RESET, headers={CSRF_HEADER: token})).status_code == 200
+    assert (await edit(client, token, revision, {"device": "Проектор"})).status_code == 409
+    assert (await confirm(client, token, revision)).status_code == 409
+
+
+async def test_cleared_required_field_stays_missing_after_chat_continues(client: AsyncClient, ai: FakeProvider):
+    token = await bootstrap(client)
+    ai.responses.extend([full_extraction(), {"topic": "service", "device": field("Ноутбук Орбита")}])
+    preview = (await send(client, token, FULL_MESSAGE)).json()["draft"]
+    cleared = await edit(client, token, preview["revision"], {"device": None})
+    assert cleared.status_code == 200 and cleared.json()["fields"]["device"] is None
+    follow_up = (await send(client, token, "Пока устройство уточняю.")).json()["draft"]
+    assert follow_up["missing_fields"] == ["device"]
+    assert (await confirm(client, token, follow_up["revision"])).status_code == 422

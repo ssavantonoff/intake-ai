@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Annotated
 
-from pydantic import UUID4, BaseModel, ConfigDict, StringConstraints
+from pydantic import UUID4, BaseModel, ConfigDict, Field, StringConstraints
 
 from app.models.enums import ConversationState, MessageRole
 from app.schemas.ticket import TicketDraft
@@ -45,14 +45,37 @@ class ChatMessageRead(MessageCreate):
     created_at: datetime
 
 
+class ChatDraftPreview(BaseModel):
+    fields: TicketDraft
+    revision: int
+    missing_fields: list[str]
+    processing: bool = False
+
+
+class ChatConfirmRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    revision: Annotated[int, Field(strict=True, ge=0)]
+
+
+class EditableDraft(TicketDraft):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ChatDraftUpdate(ChatConfirmRequest):
+    fields: EditableDraft
+
+
 class ChatHistory(BaseModel):
     messages: list[ChatMessageRead]
     state: ConversationState
     ticket_id: int | None = None
     csrf_token: str
+    draft: ChatDraftPreview | None = None
 
 
 class ChatReply(BaseModel):
     message: str
     state: ConversationState
     ticket_id: int | None = None
+    draft: ChatDraftPreview | None = None

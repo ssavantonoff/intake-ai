@@ -32,3 +32,11 @@ async def test_static_file_is_available(client: AsyncClient, path: str) -> None:
 
     assert response.status_code == 200
     assert response.content
+
+async def test_chat_page_offers_all_editable_fields_and_explicit_confirmation(client: AsyncClient) -> None:
+    html = (await client.get("/")).text
+    assert "/api/chat/draft" in html and "/api/chat/confirm" in html
+    assert "Предварительная заявка" in html and "Подтвердить заявку" in html
+    assert "Сохранить правки" in html
+    for field in ("customer_name", "phone", "device", "description", "category", "priority"):
+        assert f'name="{field}"' in html

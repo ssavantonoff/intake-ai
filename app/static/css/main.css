@@ -40,3 +40,13 @@ nav {
     margin-block: 0.25rem 0.75rem;
     font: inherit;
 }
+
+[data-draft-form] input,
+[data-draft-form] select,
+[data-draft-form] textarea {
+    display: block;
+    box-sizing: border-box;
+    width: 100%;
+    margin-block: 0.25rem 0.75rem;
+    font: inherit;
+}

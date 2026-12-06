@@ -30,9 +30,9 @@ async def test_ollama_sends_local_structured_chat_request(test_settings: Setting
         assert body["model"] == "qwen3.5:9b-q4_K_M"
         assert body["think"] is False and body["stream"] is False
         assert body["options"] == {"temperature": 0, "num_ctx": 4096, "num_predict": OUTPUT_RESERVE}
-        assert body["format"] == A2_GENERATION_SCHEMA
+        assert body["format"] == OLLAMA_GENERATION_SCHEMA
         assert "tools" not in body
-        assert body["messages"][0] == {"role": "system", "content": A2_PROMPT}
+        assert body["messages"][0] == {"role": "system", "content": SYSTEM_PROMPT}
         assert "Copy customer_name and device verbatim into value" in SYSTEM_PROMPT
         assert '{"value":"text","quote":"exact client text","correction":false}' in SYSTEM_PROMPT
         assert '{"quote":"exact symptoms and circumstances","correction":false}' in SYSTEM_PROMPT
@@ -182,7 +182,7 @@ async def test_ollama_retries_only_rejected_format_with_plain_json(test_settings
         )
 
     assert len(requests) == 2
-    assert requests[0]["format"] == A2_GENERATION_SCHEMA
+    assert requests[0]["format"] == OLLAMA_GENERATION_SCHEMA
     assert requests[1] == {**requests[0], "format": "json"}
     assert result.device is not None and result.device.value == "айфон 13"
 
@@ -208,7 +208,7 @@ async def test_ollama_validates_fallback_response(content: str, test_settings: S
 
 
 @pytest.mark.parametrize(("rejects_schema", "expected_formats"), [
-    (False, [A2_GENERATION_SCHEMA]), (True, [A2_GENERATION_SCHEMA, "json"]),
+    (False, [OLLAMA_GENERATION_SCHEMA]), (True, [OLLAMA_GENERATION_SCHEMA, "json"]),
 ])
 @pytest.mark.anyio
 async def test_request_rejection_remains_distinct_from_unavailability(

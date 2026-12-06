@@ -6,8 +6,10 @@ from fastapi import APIRouter, Header, HTTPException, Request, Response
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.ai.provider import AIInvalidResponse, AIRequestRejected, AITimeout, AIUnavailable
-from app.schemas.chat import ChatHistory, ChatMessageRequest, ChatReply
-from app.services.chat import ChatConflict, ChatForbidden, ChatService
+from app.schemas.chat import (
+    ChatConfirmRequest, ChatDraftPreview, ChatDraftUpdate, ChatHistory, ChatMessageRequest, ChatReply,
+)
+from app.services.chat import ChatConflict, ChatDraftInvalid, ChatForbidden, ChatService
 
 CHAT_COOKIE = "intake_chat"
 CSRF_HEADER = "X-CSRF-Token"
@@ -35,6 +37,8 @@ def _http_errors() -> Iterator[None]:
         yield
     except ChatForbidden:
         raise HTTPException(403, "Запрос не подтверждён. Обновите страницу.") from None
+    except ChatDraftInvalid as error:
+        raise HTTPException(422, str(error)) from None
     except ChatConflict as error:
         raise HTTPException(409, str(error)) from None
     except AITimeout:
@@ -72,6 +76,30 @@ async def chat_message(
     with _http_errors():
         _require_same_origin(request)
         reply = await _service(request).send(request.cookies.get(CHAT_COOKIE), csrf_token, data.message)
+    response.headers["Cache-Control"] = "no-store"
+    return reply
+
+
+@router.patch("/draft")
+def chat_draft(
+    data: ChatDraftUpdate, request: Request, response: Response, csrf_token: CsrfHeader = None,
+) -> ChatDraftPreview:
+    with _http_errors():
+        _require_same_origin(request)
+        preview = _service(request).edit_draft(
+            request.cookies.get(CHAT_COOKIE), csrf_token, data.revision, data.fields,
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return preview
+
+
+@router.post("/confirm")
+def chat_confirm(
+    data: ChatConfirmRequest, request: Request, response: Response, csrf_token: CsrfHeader = None,
+) -> ChatReply:
+    with _http_errors():
+        _require_same_origin(request)
+        reply = _service(request).confirm(request.cookies.get(CHAT_COOKIE), csrf_token, data.revision)
     response.headers["Cache-Control"] = "no-store"
     return reply
 

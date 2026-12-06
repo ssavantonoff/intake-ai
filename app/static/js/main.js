@@ -54,6 +54,12 @@ function bindIntakeChat(chat) {
     const historyList = chat.querySelector('[data-history-list]');
     const status = chat.querySelector('[data-chat-status]');
     const error = chat.querySelector('[data-chat-error]');
+    const draftForm = chat.querySelector('[data-draft-form]');
+    const draftFields = draftForm.querySelector('fieldset');
+    const draftStatus = draftForm.querySelector('[data-draft-status]');
+    const saveDraft = draftForm.querySelector('button[type="submit"]');
+    const confirmDraft = draftForm.querySelector('[data-draft-confirm]');
+    let draft = null;
     let csrfToken = '';
     let completed = false;
     let pending = false;
@@ -68,9 +74,36 @@ function bindIntakeChat(chat) {
         historyList.append(entry);
     }
 
+    function editedFields() {
+        if (!draft) return {};
+        return Object.fromEntries(Object.entries(draft.fields).flatMap(([name, value]) => {
+            const edited = draftForm.elements[name].value.trim() || null;
+            return edited === value ? [] : [[name, edited]];
+        }));
+    }
+
     function updateControls() {
-        input.disabled = send.disabled = !csrfToken || completed || pending;
+        const dirty = Object.keys(editedFields()).length > 0;
+        input.disabled = send.disabled = !csrfToken || completed || pending || dirty;
         reset.disabled = !csrfToken || pending;
+        draftFields.disabled = !draft || pending || draft.processing;
+        saveDraft.disabled = !dirty || pending || draft?.processing;
+        confirmDraft.disabled = !draft || dirty || pending || draft.processing || draft.missing_fields.length > 0;
+        if (draft) {
+            if (dirty) draftStatus.textContent = 'Сохраните правки перед подтверждением или отправкой сообщения.';
+            else if (draft.processing) draftStatus.textContent = 'Чат обрабатывает сообщение. Обновите страницу, чтобы увидеть результат.';
+            else if (draft.missing_fields.length) draftStatus.textContent = 'Заполните все поля, кроме срочности.';
+            else draftStatus.textContent = 'Проверьте данные и подтвердите заявку.';
+        }
+    }
+
+    function renderDraft(preview) {
+        draft = preview;
+        draftForm.hidden = completed;
+        if (!draft) return;
+        for (const [name, value] of Object.entries(draft.fields)) {
+            draftForm.elements[name].value = value ?? '';
+        }
     }
 
     function renderHistory(data) {
@@ -80,6 +113,7 @@ function bindIntakeChat(chat) {
         }
         csrfToken = data.csrf_token;
         completed = data.state === 'completed';
+        renderDraft(data.draft);
     }
 
     async function readResponse(response) {
@@ -87,7 +121,8 @@ function bindIntakeChat(chat) {
         if (!response.ok || !data) {
             throw new Error(typeof data?.detail === 'string'
                 ? data.detail
-                : 'Не удалось получить ответ от сервера.');
+                : response.status === 422 ? 'Проверьте значения и длину полей.'
+                    : 'Не удалось получить ответ от сервера.');
         }
         return data;
     }
@@ -115,23 +150,57 @@ function bindIntakeChat(chat) {
         renderHistory(await readResponse(await fetch(chat.dataset.history)));
     }
 
+    async function sendJSON(endpoint, method, data) {
+        return fetch(endpoint, {
+            method,
+            headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+            body: JSON.stringify(data),
+        });
+    }
+
+    async function readMutation(response) {
+        if (response.status === 409 || response.status === 403) await loadHistory();
+        return readResponse(response);
+    }
+
     form.addEventListener('submit', (event) => {
         event.preventDefault();
         const message = input.value.trim();
-        if (!message || !csrfToken || completed) return;
+        if (!message || !csrfToken || completed || send.disabled) return;
         void perform(async () => {
-            const response = await fetch(chat.dataset.message, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
-                body: JSON.stringify({ message }),
-            });
-            if (response.status === 409 || response.status === 403) await loadHistory();
+            const response = await sendJSON(chat.dataset.message, 'POST', { message });
+            // A failed extraction may have invalidated a field or changed the draft version.
+            if (!response.ok && response.status !== 422) await loadHistory();
             const result = await readResponse(response);
             appendMessage('user', message);
             appendMessage('assistant', result.message);
             input.value = '';
-            completed = result.state === 'completed';
+            renderDraft(result.draft);
         }, 'Ожидаем ответ…');
+    });
+
+    draftForm.addEventListener('input', updateControls);
+    draftForm.addEventListener('change', updateControls);
+    draftForm.addEventListener('submit', (event) => {
+        event.preventDefault();
+        if (saveDraft.disabled) return;
+        const changes = { revision: draft.revision, fields: editedFields() };
+        void perform(async () => {
+            const response = await sendJSON(chat.dataset.draft, 'PATCH', changes);
+            renderDraft(await readMutation(response));
+        }, 'Сохраняем правки…');
+    });
+
+    confirmDraft.addEventListener('click', () => {
+        if (confirmDraft.disabled) return;
+        const revision = draft.revision;
+        void perform(async () => {
+            const response = await sendJSON(chat.dataset.confirm, 'POST', { revision });
+            const result = await readMutation(response);
+            appendMessage('assistant', result.message);
+            completed = result.state === 'completed';
+            renderDraft(result.draft);
+        }, 'Подтверждаем заявку…');
     });
 
     reset.addEventListener('click', () => {

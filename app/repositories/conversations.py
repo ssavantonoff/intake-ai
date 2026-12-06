@@ -23,7 +23,7 @@ class ConversationRepository:
         return self.session.get(Conversation, conversation_id)
 
     def update_draft(
-        self, conversation_id: str, draft: TicketDraft, *, metadata: dict[str, list[str]] | None = None,
+        self, conversation_id: str, draft: TicketDraft, *, metadata: dict[str, list[str] | bool | None] | None = None,
     ) -> Conversation | None:
         fields = draft.model_dump(mode="json", exclude_unset=True)
         if not fields and not metadata:
@@ -33,14 +33,23 @@ class ConversationRepository:
         for field, value in fields.items():
             json_arguments.extend((f"$.{field}", value))
 
+        removed = []
         for field, value in (metadata or {}).items():
-            json_arguments.extend((f"$.{field}", func.json(json.dumps(value))))
+            if value is None:
+                removed.append(f"$.{field}")
+            else:
+                json_arguments.extend((f"$.{field}", func.json(json.dumps(value))))
 
         # Применяем поля к текущему JSON в SQLite в рамках одного UPDATE.
+        draft_data = Conversation.draft_data
+        if json_arguments:
+            draft_data = func.json_set(draft_data, *json_arguments)
+        if removed:
+            draft_data = func.json_remove(draft_data, *removed)
         statement = (
             update(Conversation)
             .where(Conversation.id == conversation_id)
-            .values(draft_data=func.json_set(Conversation.draft_data, *json_arguments))
+            .values(draft_data=draft_data)
             .execution_options(synchronize_session=False)
         )
         self.session.execute(statement)
