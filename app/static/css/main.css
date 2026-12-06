@@ -16,3 +16,37 @@ nav {
     flex-wrap: wrap;
     gap: 0.5rem 1rem;
 }
+
+.chat-history {
+    padding: 0;
+    list-style: none;
+}
+
+.chat-history li {
+    margin-block: 0.75rem;
+    padding-block: 0.75rem;
+    border-block-start: 1px solid #ccc;
+}
+
+.chat-history p {
+    margin: 0.25rem 0 0;
+    white-space: pre-wrap;
+}
+
+[data-chat-form] textarea {
+    display: block;
+    box-sizing: border-box;
+    width: 100%;
+    margin-block: 0.25rem 0.75rem;
+    font: inherit;
+}
+
+[data-draft-form] input,
+[data-draft-form] select,
+[data-draft-form] textarea {
+    display: block;
+    box-sizing: border-box;
+    width: 100%;
+    margin-block: 0.25rem 0.75rem;
+    font: inherit;
+}

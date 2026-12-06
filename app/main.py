@@ -1,23 +1,30 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
+from app.ai.ollama import OllamaProvider
 from app.config import PROJECT_ROOT, Settings
 from app.database import create_database
-from app.routers import auth, health, pages, tickets
+from app.routers import auth, chat, health, pages, tickets
 
 APP_DIR = PROJECT_ROOT / "app"
 
 
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+    settings = application.state.settings
     try:
-        yield
+        async with httpx.AsyncClient(
+            base_url=str(settings.ollama_url), timeout=settings.ollama_timeout_seconds, trust_env=False
+        ) as client:
+            application.state.ai_provider = OllamaProvider(settings, client)
+            yield
     finally:
         application.state.engine.dispose()
 
@@ -46,6 +53,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(health.router, prefix="/api")
     application.include_router(auth.router, prefix="/api")
     application.include_router(tickets.router, prefix="/api")
+    application.include_router(chat.router, prefix="/api")
     return application
 
 
