@@ -49,8 +49,10 @@ if (logoutForm) {
 function bindIntakeChat(chat) {
     const form = chat.querySelector('[data-chat-form]');
     const input = form.elements.message;
+    const messageEntry = chat.querySelector('[data-message-entry]');
     const send = form.querySelector('button[type="submit"]');
     const reset = document.querySelector('.site-header [data-chat-reset]');
+    const resetDialog = document.querySelector('[data-reset-dialog]');
     const cancel = form.querySelector('[data-chat-cancel]');
     const manual = form.querySelector('[data-chat-manual]');
     const scroll = chat.querySelector('[data-chat-scroll]');
@@ -63,11 +65,20 @@ function bindIntakeChat(chat) {
     const historyList = chat.querySelector('[data-history-list]');
     const status = chat.querySelector('[data-chat-status]');
     const error = chat.querySelector('[data-chat-error]');
+    const retryHistory = chat.querySelector('[data-history-retry]');
+    const editHint = chat.querySelector('[data-chat-edit-hint]');
+    const recovery = chat.querySelector('[data-chat-recovery]');
+    const recoveryTitle = recovery.querySelector('h2');
+    const recoveryDescription = recovery.querySelector('[data-recovery-description]');
+    const restoreRecovery = recovery.querySelector('[data-restore-recovery]');
+    const discardRecovery = recovery.querySelector('[data-discard-recovery]');
     const draftForm = chat.querySelector('[data-draft-form]');
     const draftFields = draftForm.querySelector('fieldset');
     const draftTitle = draftForm.querySelector('[data-draft-title]');
     const draftStatus = draftForm.querySelector('[data-draft-status]');
     const draftError = draftForm.querySelector('[data-draft-error]');
+    const phone = draftForm.elements.phone;
+    const phoneError = draftForm.querySelector('[data-draft-phone-error]');
     const confirmDraft = draftForm.querySelector('[data-draft-confirm]');
     const revertDraft = draftForm.querySelector('[data-draft-revert]');
     const requiredFields = ['customer_name', 'phone', 'device', 'category', 'description'];
@@ -86,6 +97,9 @@ function bindIntakeChat(chat) {
     let activeMessage = null;
     let deliveryToCheck = null;
     let historyTimer;
+    let historyLoadFailed = false;
+    let historyCheck = null;
+    let recoverableInput = null;
     let reviewConversation = null;
     const manualKey = 'intake-chat.manual-conversation';
     let manualConversation = null;
@@ -113,6 +127,12 @@ function bindIntakeChat(chat) {
             ? `${viewport.height}px`
             : '';
         document.body.style.setProperty('--chat-height', height);
+        const active = document.activeElement;
+        if (draftForm.contains(active)) {
+            requestAnimationFrame(() => {
+                if (document.activeElement === active) active.scrollIntoView({ block: 'nearest' });
+            });
+        }
     }
     viewport?.addEventListener('resize', fitVisibleViewport);
     fitVisibleViewport();
@@ -122,6 +142,7 @@ function bindIntakeChat(chat) {
             const viewportRect = scroll.getBoundingClientRect();
             let offset = scroll.scrollHeight;
             if (review && !draftForm.hidden) {
+                if (draftForm.contains(document.activeElement)) return;
                 offset = scroll.scrollTop + draftForm.getBoundingClientRect().top - viewportRect.top - 14;
             } else if (message?.isConnected) {
                 offset = Math.max(0, scroll.scrollTop + message.getBoundingClientRect().bottom - viewportRect.bottom + 16);
@@ -167,13 +188,30 @@ function bindIntakeChat(chat) {
         }));
     }
 
+    function warnBeforeLeaving(event) {
+        event.preventDefault();
+        event.returnValue = true;
+    }
+
+    function setPhoneError(message = '') {
+        phoneError.textContent = message;
+        if (message) {
+            phone.setAttribute('aria-invalid', 'true');
+            phone.setAttribute('aria-describedby', phoneError.id);
+        } else {
+            phone.removeAttribute('aria-invalid');
+            phone.removeAttribute('aria-describedby');
+        }
+    }
+
     function updateControls() {
         const ready = draft && !draft.processing && !draft.awaiting_device_model && draft.missing_fields.length === 0;
         if (ready) reviewConversation = draft.conversation_id;
         const manualMode = draft && manualConversation === draft.conversation_id;
         const reviewing = draft && !draft.awaiting_device_model && reviewConversation === draft.conversation_id;
-        const reveal = draftForm.hidden && !completed && (reviewing || manualMode);
-        draftForm.hidden = completed || !(reviewing || manualMode);
+        const showDraft = !completed && !recoverableInput && (reviewing || manualMode);
+        const reveal = draftForm.hidden && showDraft;
+        draftForm.hidden = !showDraft;
         if (reveal) {
             draftForm.classList.add('draft-card-reveal');
             moveToEnd({ smooth: true, review: true });
@@ -183,22 +221,43 @@ function bindIntakeChat(chat) {
         if (processing && !waiting.isConnected) historyList.append(waiting);
         if (!processing) waiting.remove();
         const hasMessages = Boolean(historyList.querySelector('.chat-message'));
-        welcome.hidden = completed || !draftForm.hidden || hasMessages || processing;
-        composer.hidden = completed;
+        welcome.hidden = completed || recoverableInput || !draftForm.hidden || hasMessages || processing;
+        composer.hidden = completed && !historyCheck;
         success.hidden = !completed || ticketId === null;
         successTitle.textContent = ticketId === null ? '' : `Заявка №${ticketId} принята`;
         const dirty = Object.keys(editedFields()).length > 0;
+        const checkingEdits = historyCheck && (historyCheck.message || Object.keys(historyCheck.fields).length);
+        if (dirty || recoverableInput || checkingEdits) window.addEventListener('beforeunload', warnBeforeLeaving);
+        else window.removeEventListener('beforeunload', warnBeforeLeaving);
+        const hint = dirty ? 'Подтвердите заявку или отмените правки, чтобы продолжить переписку.' : '';
+        if (editHint.textContent !== hint) editHint.textContent = hint;
         const busy = pending || cancelling;
-        input.disabled = !csrfToken || completed || dirty || (!activeMessage && processing);
+        const blocked = Boolean(historyCheck || recoverableInput);
+        recovery.hidden = !recoverableInput;
+        restoreRecovery.hidden = completed;
+        restoreRecovery.disabled = busy || processing || Boolean(historyCheck);
+        discardRecovery.disabled = busy || Boolean(historyCheck);
+        recoveryDescription.textContent = completed
+            ? 'Начните новое обращение, чтобы перенести данные.'
+            : 'Сервер переключил диалог. Можно перенести несохранённые данные в текущий диалог и проверить их перед отправкой.';
+        retryHistory.hidden = !historyLoadFailed;
+        retryHistory.disabled = busy;
+        const hideMessageEntry = dirty || blocked;
+        if (messageEntry.hidden !== hideMessageEntry) {
+            messageEntry.hidden = hideMessageEntry;
+            if (!hideMessageEntry) sizeMessage();
+        }
+        input.disabled = !csrfToken || completed || dirty || blocked || (!activeMessage && processing);
         input.readOnly = busy;
         send.disabled = input.disabled || busy || processing || !input.value.trim();
-        reset.hidden = !hasMessages;
-        reset.disabled = successReset.disabled = !csrfToken || busy || processing;
+        reset.hidden = !hasMessages && !dirty;
+        successReset.disabled = !csrfToken || busy || processing || Boolean(historyCheck);
+        reset.disabled = successReset.disabled || Boolean(recoverableInput);
         cancel.hidden = completed || !(activeMessage || draft?.processing);
-        cancel.disabled = cancel.hidden || !csrfToken || cancelling || (pending && !activeMessage);
-        manual.hidden = !draft || completed || !draftForm.hidden || !cancel.hidden;
+        cancel.disabled = cancel.hidden || !csrfToken || Boolean(historyCheck) || cancelling || (pending && !activeMessage);
+        manual.hidden = !draft || blocked || completed || !draftForm.hidden || !cancel.hidden;
         manual.disabled = manual.hidden || !csrfToken || busy || processing;
-        draftFields.disabled = draftForm.hidden || busy || processing;
+        draftFields.disabled = draftForm.hidden || blocked || busy || processing;
         confirmDraft.disabled = draftFields.disabled;
         revertDraft.hidden = !dirty;
         if (draft) {
@@ -212,6 +271,7 @@ function bindIntakeChat(chat) {
     }
 
     function renderDraft(preview) {
+        setPhoneError();
         draft = preview;
         if (!draft) return;
         for (const [name, value] of Object.entries(draft.fields)) {
@@ -252,49 +312,119 @@ function bindIntakeChat(chat) {
     async function readResponse(response) {
         const data = await response.json().catch(() => null);
         if (!response.ok || !data) {
-            throw new Error(typeof data?.detail === 'string'
+            const error = new Error(typeof data?.detail === 'string'
                 ? data.detail
                 : response.status === 422 ? 'Проверьте значения и длину полей.'
                     : 'Не удалось получить ответ от сервера.');
+            error.field = response.headers.get('X-Invalid-Field');
+            throw error;
         }
         return data;
     }
 
     async function perform(task, label, errorTarget = error) {
         if (pending || cancelling) return;
+        const draftHadFocus = errorTarget === draftError
+            && (draftForm.contains(document.activeElement) || document.activeElement === document.body);
+        let movedFocus = false;
+        const noteFocus = () => { movedFocus = true; };
+        if (draftHadFocus) document.addEventListener('focusin', noteFocus, { once: true });
         pending = true;
         for (const notice of [error, draftError, successError]) notice.textContent = '';
         status.dataset.working = String(Boolean(label));
         status.textContent = label;
         updateControls();
+        let invalidPhone = false;
         try {
             await task();
+            return true;
         } catch (problem) {
-            errorTarget.textContent = problem instanceof TypeError
-                ? 'Не удалось связаться с сервером.'
-                : problem.message;
+            invalidPhone = errorTarget === draftError && problem.field === 'phone';
+            if (invalidPhone) setPhoneError(problem.message);
+            else errorTarget.textContent = problem instanceof TypeError
+                ? 'Не удалось связаться с сервером.' : problem.message;
+            return false;
         } finally {
             status.textContent = '';
             status.dataset.working = 'false';
             pending = false;
             updateControls();
+            document.removeEventListener('focusin', noteFocus);
+            if (invalidPhone && draftHadFocus && !movedFocus) phone.focus();
+            else if (!recovery.hidden && document.activeElement === document.body) recoveryTitle.focus();
         }
     }
 
-    async function loadHistory(signal, keepEdits = false) {
+    async function loadHistory(signal) {
         const data = await readResponse(await fetch(chat.dataset.history, { signal }));
-        const changedConversation = data.draft?.conversation_id !== draft?.conversation_id;
-        if (!signal?.aborted && !(keepEdits && changedConversation)) renderHistory(data);
+        if (!signal?.aborted) renderHistory(data);
     }
+
+    function captureInput() {
+        return { conversationId: draft?.conversation_id, ticketId, fields: editedFields(), message: input.value };
+    }
+
+    async function reconcileHistory() {
+        const previous = historyCheck;
+        const data = await readResponse(await fetch(chat.dataset.history));
+        const changed = data.draft?.conversation_id !== previous.conversationId || (data.ticket_id ?? null) !== previous.ticketId;
+        if (changed) {
+            if (Object.keys(previous.fields).length || previous.message) recoverableInput = previous;
+            input.value = '';
+            sizeMessage();
+        }
+        renderHistory(data, changed ? {} : previous.fields);
+        historyCheck = null;
+        return changed;
+    }
+
+    async function initializeHistory() {
+        try {
+            if (historyCheck) {
+                if (!await reconcileHistory()) {
+                    (completed ? successError : error).textContent = 'Диалог остался прежним. Можно продолжить работу.';
+                }
+            } else {
+                await loadHistory();
+            }
+            historyLoadFailed = false;
+        } catch {
+            historyLoadFailed = true;
+            throw new Error(historyCheck
+                ? 'Не удалось проверить текущий диалог. Повторите загрузку переписки.'
+                : 'Не удалось загрузить переписку. Повторите загрузку.');
+        }
+    }
+
+    retryHistory.addEventListener('click', async () => {
+        if (retryHistory.disabled) return;
+        let movedFocus = false;
+        const noteFocus = event => {
+            if (event.target !== retryHistory) movedFocus = true;
+        };
+        document.addEventListener('focusin', noteFocus);
+        const loaded = await perform(initializeHistory, 'Загружаем переписку…');
+        document.removeEventListener('focusin', noteFocus);
+        if (movedFocus || ![retryHistory, document.body].includes(document.activeElement)) return;
+        if (loaded) {
+            if (!recovery.hidden) recoveryTitle.focus();
+            else if (completed) successTitle.focus();
+            else if (!input.disabled) input.focus();
+            else if (!confirmDraft.disabled) {
+                const firstEdit = Object.keys(editedFields())[0] ?? 'customer_name';
+                draftForm.elements[firstEdit].focus();
+            } else if (!cancel.hidden) cancel.focus();
+        } else if (loaded === false) retryHistory.focus();
+    });
 
     function scheduleHistoryRefresh() {
         clearTimeout(historyTimer);
-        if (pending || cancelling || activeMessage || !(draft?.processing || deliveryToCheck)) return;
+        if (pending || cancelling || historyCheck || activeMessage || !(draft?.processing || deliveryToCheck)) return;
         historyTimer = setTimeout(async () => {
             const before = draft;
             try {
                 const data = await readResponse(await fetch(chat.dataset.history));
-                if (draft === before && !pending && !cancelling) {
+                if (draft === before && !pending && !cancelling && !historyCheck) {
                     if (data.draft?.processing && data.draft.conversation_id === before.conversation_id
                         && data.draft.revision === before.revision) return;
                     renderHistory(data);
@@ -316,8 +446,11 @@ function bindIntakeChat(chat) {
         });
     }
 
-    async function readMutation(response, keepEdits = false) {
-        if (response.status === 409 || response.status === 403) await loadHistory(undefined, keepEdits);
+    async function readMutation(response, previous) {
+        if (response.status === 409 || response.status === 403) {
+            historyCheck = previous ?? captureInput();
+            await initializeHistory();
+        }
         return readResponse(response);
     }
 
@@ -407,6 +540,30 @@ function bindIntakeChat(chat) {
         draftForm.elements[draft.missing_fields[0] ?? 'customer_name'].focus();
     });
 
+    restoreRecovery.addEventListener('click', () => {
+        if (restoreRecovery.disabled || !recoverableInput || !draft) return;
+        const { fields, message } = recoverableInput;
+        recoverableInput = null;
+        for (const [name, value] of Object.entries(fields)) draftForm.elements[name].value = value ?? '';
+        input.value = message;
+        if (Object.keys(fields).length) {
+            openManualDraft();
+            draftForm.elements[Object.keys(fields)[0]].focus();
+        } else {
+            updateControls();
+            input.focus();
+        }
+    });
+
+    discardRecovery.addEventListener('click', () => {
+        recoverableInput = null;
+        updateControls();
+        if (completed) successReset.focus();
+        else if (!input.disabled) input.focus();
+        else if (!cancel.hidden) cancel.focus();
+    });
+
+    phone.addEventListener('input', () => setPhoneError());
     draftForm.addEventListener('input', updateControls);
     draftForm.addEventListener('change', updateControls);
     revertDraft.addEventListener('click', () => {
@@ -418,20 +575,24 @@ function bindIntakeChat(chat) {
     draftForm.addEventListener('submit', (event) => {
         event.preventDefault();
         if (confirmDraft.disabled) return;
+        draftError.textContent = '';
+        setPhoneError();
         const missing = requiredFields.find(name => !draftForm.elements[name].value.trim());
         if (missing) {
-            draftError.textContent = 'Заполните обязательные поля заявки перед подтверждением.';
+            if (missing === 'phone') setPhoneError('Укажите контактный телефон.');
+            else draftError.textContent = 'Заполните обязательные поля заявки перед подтверждением.';
             draftForm.elements[missing].focus();
             return;
         }
-        const changes = editedFields();
+        const previous = captureInput();
+        const changes = previous.fields;
         void perform(async () => {
             if (Object.keys(changes).length) {
                 const response = await sendJSON(chat.dataset.draft, 'PATCH', { revision: draft.revision, fields: changes });
-                renderDraft(await readMutation(response, true));
+                renderDraft(await readMutation(response, previous));
             }
             const response = await sendJSON(chat.dataset.confirm, 'POST', { revision: draft.revision });
-            const result = await readMutation(response);
+            const result = await readMutation(response, previous);
             completed = result.state === 'completed';
             ticketId = result.ticket_id ?? null;
             renderDraft(result.draft);
@@ -440,22 +601,42 @@ function bindIntakeChat(chat) {
         }, 'Подтверждаем заявку…', draftError);
     });
 
-    function resetConversation() {
-        if (!csrfToken) return;
-        void perform(async () => {
-            const response = await fetch(chat.dataset.reset, {
-                method: 'POST', headers: { 'X-CSRF-Token': csrfToken },
-            });
-            if (response.status === 409 || response.status === 403) await loadHistory();
-            renderHistory(await readResponse(response), {});
+    async function resetConversation() {
+        if (successReset.disabled || (!completed && reset.disabled)) return;
+        const previous = captureInput();
+        const resetDone = await perform(async () => {
+            try {
+                const response = await fetch(chat.dataset.reset, {
+                    method: 'POST', headers: { 'X-CSRF-Token': csrfToken },
+                });
+                renderHistory(await readResponse(response), {});
+            } catch {
+                historyCheck = previous;
+                await initializeHistory();
+                return;
+            }
             input.value = '';
             sizeMessage();
-        }, 'Начинаем новый диалог…', completed ? successError : error);
+        }, 'Начинаем новый диалог…');
+        if (resetDone && document.activeElement === document.body) {
+            if (!recovery.hidden) recoveryTitle.focus();
+            else if (!input.disabled) input.focus();
+        }
     }
-    reset.addEventListener('click', resetConversation);
+    reset.addEventListener('click', () => {
+        if (completed) {
+            void resetConversation();
+            return;
+        }
+        resetDialog.returnValue = '';
+        resetDialog.showModal();
+    });
+    resetDialog.addEventListener('close', () => {
+        if (resetDialog.returnValue === 'reset') void resetConversation();
+    });
     successReset.addEventListener('click', resetConversation);
 
-    void perform(loadHistory, 'Загружаем переписку…');
+    void perform(initializeHistory, 'Загружаем переписку…');
 }
 
 const intakeChat = document.querySelector('#intake-chat');

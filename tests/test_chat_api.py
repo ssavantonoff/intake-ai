@@ -1255,6 +1255,8 @@ async def test_batch_form_updates_are_atomic(client: AsyncClient, ai: FakeProvid
     changes = {"customer_name": "Фёдор", "device": "Телевизор", "phone": "9000000015"}
     invalid = await edit(client, token, old["revision"], {**changes, "phone": "123"})
     assert invalid.status_code == 422
+    assert invalid.headers["X-Invalid-Field"] == "phone"
+    assert invalid.json() == {"detail": "Укажите корректный контактный телефон."}
     assert (await client.get(HISTORY)).json()["draft"] == old
 
     saved = await edit(client, token, old["revision"], changes)
