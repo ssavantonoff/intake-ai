@@ -38,7 +38,8 @@ def _http_errors() -> Iterator[None]:
     except ChatForbidden:
         raise HTTPException(403, "Запрос не подтверждён. Обновите страницу.") from None
     except ChatDraftInvalid as error:
-        raise HTTPException(422, str(error)) from None
+        headers = {"X-Invalid-Field": error.field} if error.field else None
+        raise HTTPException(422, str(error), headers=headers) from None
     except ChatConflict as error:
         raise HTTPException(409, str(error)) from None
     except AITimeout:

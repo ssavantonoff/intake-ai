@@ -1,0 +1,489 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>Intake AI — регрессионные проверки</title>
+<h1>Проверки интерфейса Intake AI</h1>
+<ol id="results"></ol>
+<iframe title="Тестируемое приложение" width="100%" height="720"></iframe>
+<script type="module">
+    const frame = document.querySelector('iframe');
+    const results = document.querySelector('#results');
+    const find = selector => frame.contentDocument.querySelector(selector);
+    const visible = element => Boolean(element?.getClientRects().length);
+
+    async function waitFor(check, description) {
+        const deadline = performance.now() + 5000;
+        do {
+            if (check()) return;
+            await new Promise(resolve => setTimeout(resolve, 25));
+        } while (performance.now() < deadline);
+        throw new Error(description);
+    }
+
+    function assert(condition, description) {
+        if (!condition) throw new Error(description);
+    }
+
+    function fill(selector, value) {
+        const element = find(selector);
+        element.value = value;
+        element.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+
+    function inside(element, container) {
+        const box = element.getBoundingClientRect();
+        const area = container.getBoundingClientRect();
+        return box.width > 0 && box.height > 0
+            && box.top >= area.top - 1 && box.bottom <= area.bottom + 1
+            && box.left >= area.left - 1 && box.right <= area.right + 1;
+    }
+
+    function leavingIsPrevented() {
+        const event = new Event('beforeunload', { cancelable: true });
+        return !frame.contentWindow.dispatchEvent(event);
+    }
+
+    async function setFaults(faults) {
+        const response = await fetch('/ui-regressions/faults', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(faults),
+        });
+        assert(response.ok, 'Не удалось настроить тестовый сбой');
+    }
+
+    async function history() {
+        const response = await fetch('/api/chat/history');
+        assert(response.ok, 'Не удалось прочитать состояние на сервере');
+        return response.json();
+    }
+
+    function confirmReset() {
+        find('[data-chat-reset]').click();
+        find('[data-reset-dialog] [value="reset"]').click();
+    }
+
+    function contrast(first, second) {
+        function luminance(rgb) {
+            return rgb.map(value => value / 255)
+                .map(value => value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4)
+                .reduce((sum, value, index) => sum + value * [.2126, .7152, .0722][index], 0);
+        }
+        const [dark, light] = [luminance(first), luminance(second)].sort((a, b) => a - b);
+        return (light + .05) / (dark + .05);
+    }
+
+    function color(element, property) {
+        return frame.contentWindow.getComputedStyle(element)[property].match(/[\d.]+/g).map(Number);
+    }
+
+    function composite([red, green, blue, alpha = 1], background) {
+        return [red, green, blue].map((value, index) => value * alpha + background[index] * (1 - alpha));
+    }
+
+    async function test(name, run) {
+        const item = document.createElement('li');
+        results.append(item);
+        try {
+            const details = await run();
+            item.textContent = details ? `PASS — ${name} (${details})` : `PASS — ${name}`;
+        } catch (error) {
+            item.textContent = `FAIL — ${name} — ${error.message}`;
+            document.title = 'FAIL — Intake AI';
+            throw error;
+        }
+    }
+
+    frame.src = '/';
+    await test('Повторная загрузка истории восстанавливает чат', async () => {
+        const retry = '[data-history-retry]';
+        await waitFor(() => visible(find(retry)), 'Кнопка повтора не появилась');
+        const initialDocument = frame.contentDocument;
+        assert(find('#chat-message').disabled, 'Чат доступен до получения сессии');
+        find(retry).click();
+        await waitFor(() => !find('#chat-message').disabled, 'Чат не восстановился');
+        assert(frame.contentDocument === initialDocument, 'Страница перезагрузилась');
+        assert(!visible(find(retry)), 'Кнопка повтора осталась видимой');
+    });
+
+    await test('Задержанные ошибка и успех истории сохраняют выбранный фокус', async () => {
+        await setFaults({ history: [{ status: 503 }, { status: 503, delay: 0.4 }, { delay: 0.4 }] });
+        frame.contentWindow.location.reload();
+        const retry = '[data-history-retry]';
+        await waitFor(() => visible(find(retry)) && !find(retry).disabled, 'Нет кнопки после 503');
+        for (const restored of [false, true]) {
+            find(retry).focus();
+            find(retry).click();
+            const brand = find('.site-header a');
+            brand.focus();
+            assert(frame.contentDocument.activeElement === brand, 'Не удалось перевести фокус во время ожидания');
+            await waitFor(
+                () => restored ? !find('#chat-message').disabled : !find(retry).disabled,
+                'Повтор загрузки не завершился',
+            );
+            assert(frame.contentDocument.activeElement === brand, 'Поздний ответ перехватил фокус');
+        }
+    });
+
+    await test('Отправка и форма видны при изменении ширины, высоты и длины сообщения', async () => {
+        const sizes = [[320, 230], [320, 250], [320, 270], [320, 300], [360, 260], [375, 300],
+            [390, 844], [590, 280], [591, 280], [768, 360], [1280, 720]];
+        const values = ['', Array(12).fill('Нужна диагностика.').join('\n')];
+        const message = find('#chat-message');
+        const send = find('[data-chat-form] button[type="submit"]');
+        const composer = find('[data-chat-composer]');
+        const doc = frame.contentDocument;
+
+        async function resize(width, height) {
+            frame.width = width;
+            frame.height = height;
+            await waitFor(() => frame.contentWindow.innerWidth === width && frame.contentWindow.innerHeight === height,
+                `Не установился размер ${width} × ${height}`);
+        }
+
+        function checkSend(width, height, enabled) {
+            const rect = send.getBoundingClientRect();
+            const size = `${width} × ${height}`;
+            assert(send.disabled !== enabled, `Неверное состояние кнопки при ${size}`);
+            assert(inside(send, composer) && inside(send, doc.documentElement)
+                && rect.width >= 44 && rect.height >= 44, `Кнопка обрезана при ${size}`);
+            for (const y of [rect.top + 2, rect.bottom - 2]) {
+                assert(send.contains(doc.elementFromPoint(rect.left + rect.width / 2, y)),
+                    `Кнопка перекрыта при ${size}`);
+            }
+            assert(doc.documentElement.scrollWidth <= width, `Горизонтальная прокрутка при ${size}`);
+        }
+
+        for (const [width, height] of sizes) {
+            await resize(width, height);
+            composer.scrollTop = 0;
+            message.focus();
+            for (const value of values) {
+                fill('#chat-message', value);
+                assert(doc.activeElement === message, 'Во время набора потерян фокус');
+                checkSend(width, height, Boolean(value));
+            }
+        }
+
+        find('[data-chat-manual]').click();
+        const scroll = find('[data-chat-scroll]');
+        const controls = find('[data-draft-form]').querySelectorAll('input, select, textarea, button');
+        for (const [width, height] of sizes) {
+            await resize(width, height);
+            for (const value of values) {
+                fill('#chat-message', value);
+                checkSend(width, height, Boolean(value));
+                fill('#draft-name', 'Тестовый клиент');
+                assert(message.disabled && !visible(find('[data-message-entry]')), 'Поле чата не свернулось');
+                for (const control of controls) {
+                    control.focus();
+                    await waitFor(() => doc.activeElement === control && inside(control, scroll),
+                        `Не виден элемент формы ${control.name || control.textContent} при ${width} × ${height}`);
+                }
+                find('[data-draft-revert]').click();
+                assert(!message.disabled && message.value === value, 'Текст изменился после раскрытия поля');
+                checkSend(width, height, Boolean(value));
+            }
+        }
+        await resize(960, 720);
+        fill('#draft-name', 'Тестовый клиент');
+        confirmReset();
+        await waitFor(() => visible(find('[data-chat-welcome]')) && !message.disabled, 'Диалог не сбросился');
+        frame.width = '100%';
+        return `${sizes.length} размеров, пустое сообщение и 12 строк`;
+    });
+
+    await test('Во время обработки кнопка отправки остаётся видимой в низком окне', async () => {
+        frame.width = '320';
+        frame.height = '250';
+        await waitFor(() => frame.contentWindow.innerWidth === 320 && frame.contentWindow.innerHeight === 250,
+            'Размер окна не применился');
+        const message = find('#chat-message');
+        const send = find('[data-chat-form] button[type="submit"]');
+        const composer = find('[data-chat-composer]');
+        const text = 'Нужна диагностика.\nЭкран мерцает.';
+        await setFaults({ message: [{ status: 503, delay: 0.45 }] });
+        message.focus();
+        fill('#chat-message', text);
+        assert(!send.disabled && inside(send, composer), 'Отправка недоступна до запроса');
+        send.click();
+        assert(message.readOnly && send.disabled && inside(send, composer), 'Кнопка скрылась во время запроса');
+        await waitFor(() => !message.readOnly && message.value === text, 'Не удалось восстановить отправленный текст');
+        assert(!send.disabled && inside(send, composer), 'Кнопка недоступна после сбоя');
+        fill('#chat-message', '');
+        frame.width = '100%';
+        frame.height = '720';
+    });
+
+    await test('Правки блокируют чат с объяснением и предупреждением об уходе', async () => {
+        find('[data-chat-manual]').click();
+        assert(!leavingIsPrevented(), 'Пустая форма предупреждает об уходе');
+        fill('#draft-name', 'Тестовый клиент');
+        assert(find('#chat-message').disabled, 'Сообщение доступно при правках');
+        assert(find('#chat-edit-hint').textContent.includes('отмените правки'), 'Нет объяснения блокировки');
+        assert(leavingIsPrevented(), 'Уход при правках не перехвачен');
+        find('[data-draft-revert]').click();
+        assert(!leavingIsPrevented(), 'После отмены правок предупреждение осталось');
+        assert(!find('#chat-message').disabled && !find('#chat-edit-hint').textContent, 'Чат остался заблокирован');
+    });
+
+    await test('Отмена сброса сохраняет правки, подтверждение сбрасывает диалог', async () => {
+        fill('#draft-name', 'Тестовый клиент');
+        find('[data-chat-reset]').focus();
+        find('[data-chat-reset]').click();
+        assert(find('[data-reset-dialog]').matches(':modal'), 'Нет подтверждения сброса');
+        assert(frame.contentDocument.activeElement.value === 'cancel', 'Фокус не на безопасном действии');
+        find('[data-reset-dialog] [value="cancel"]').click();
+        assert(find('#draft-name').value === 'Тестовый клиент', 'Правки потерялись после отмены');
+        await waitFor(() => frame.contentDocument.activeElement === find('[data-chat-reset]'), 'Фокус не вернулся');
+        find('[data-chat-reset]').click();
+        find('[data-reset-dialog] [value="reset"]').click();
+        await waitFor(() => visible(find('[data-chat-welcome]')) && !find('#chat-message').disabled, 'Диалог не сбросился');
+        assert(!leavingIsPrevented(), 'После сброса осталось предупреждение');
+    });
+
+    await test('Форма прокручивается при 320 × 270 и сохраняет многострочный текст', async () => {
+        frame.width = '320';
+        frame.height = '270';
+        const message = 'Нужна диагностика.\n'.repeat(12);
+        fill('#chat-message', message);
+        find('[data-chat-manual]').click();
+        fill('#draft-name', 'Тестовый клиент');
+        const scroll = find('[data-chat-scroll]');
+        await waitFor(() => !visible(find('[data-message-entry]')), 'Поле сообщения не свернулось');
+        assert(frame.contentWindow.innerWidth === 320 && frame.contentWindow.innerHeight === 270, 'Размеры отличаются');
+        assert(scroll.clientHeight > 100 && scroll.scrollHeight > scroll.clientHeight, 'Форма не прокручивается');
+        const controls = find('[data-draft-form]').querySelectorAll('input, select, textarea, button');
+        for (const field of controls) {
+            field.focus();
+            await waitFor(() => {
+                const area = scroll.getBoundingClientRect();
+                const box = field.getBoundingClientRect();
+                return frame.contentDocument.activeElement === field
+                    && box.top >= area.top - 1 && box.bottom <= area.bottom + 1;
+            }, `Не видно активное поле или действие: ${field.name || field.textContent}`);
+        }
+        assert(scroll.scrollTop > 0, 'К последнему действию не прокрутились');
+        const details = `${scroll.clientHeight} px доступной высоты, ${controls.length} элементов в области просмотра при фокусе`;
+        find('[data-draft-revert]').click();
+        assert(visible(find('[data-message-entry]')) && find('#chat-message').value === message, 'Текст сообщения потерян');
+        fill('#chat-message', '');
+        frame.width = '100%';
+        frame.height = '720';
+        return details;
+    });
+
+    await test('Несостоявшийся сброс сверяется с сервером и оставляет текущий черновик', async () => {
+        const previous = await history();
+        fill('#draft-name', 'Тестовый клиент');
+        await setFaults({ reset: [{ status: 503 }] });
+        confirmReset();
+        await waitFor(() => find('[data-chat-error]').textContent.includes('Диалог остался прежним'), 'Сброс не сверили');
+        assert(find('#draft-name').value === 'Тестовый клиент', 'Правки потерялись');
+        assert(!visible(find('[data-chat-recovery]')), 'Показано восстановление для того же диалога');
+        assert((await history()).draft.conversation_id === previous.draft.conversation_id, 'Диалог неожиданно изменился');
+        find('[data-draft-revert]').click();
+    });
+
+    await test('После повторной сверки текущего диалога фокус возвращается к правкам', async () => {
+        const previous = await history();
+        const retry = '[data-history-retry]';
+        for (const moveFocus of [false, true]) {
+            fill('#draft-name', 'Тестовый клиент');
+            await setFaults({ reset: [{ status: 503 }], history: [{ status: 503 }, { delay: 0.4 }] });
+            confirmReset();
+            await waitFor(() => visible(find(retry)) && !find(retry).disabled, 'Нет кнопки повтора');
+            assert(find('[data-draft-confirm]').matches(':disabled'), 'Форма доступна до сверки');
+            find(retry).focus();
+            find(retry).click();
+            const target = moveFocus ? find('.site-header a') : find('#draft-name');
+            if (moveFocus) target.focus();
+            await waitFor(() => !visible(find(retry)) && !find('[data-draft-confirm]').disabled,
+                'Повторная сверка не восстановила форму');
+            assert(frame.contentDocument.activeElement === target, 'Фокус потерян после успешной сверки');
+            assert(find('#draft-name').value === 'Тестовый клиент' && find('#chat-message').disabled,
+                'Не сохранены правки или блокировка чата');
+            assert((await history()).draft.conversation_id === previous.draft.conversation_id, 'Диалог изменился');
+            find('[data-draft-revert]').click();
+        }
+    });
+
+    await test('После выполненного сброса и потери ответа перенос правок требует подтверждения', async () => {
+        const previous = await history();
+        const message = 'Несохранённое сообщение\nВторая строка';
+        fill('#chat-message', message);
+        fill('#draft-name', 'Клиент после сброса');
+        await setFaults({ reset: [{ status: 503, after_success: true }], history: [{ status: 503 }] });
+        confirmReset();
+        const retry = '[data-history-retry]';
+        await waitFor(() => visible(find(retry)) && !find(retry).disabled, 'Нет способа продолжить сверку');
+        assert(find('[data-draft-confirm]').matches(':disabled') && find('#chat-message').disabled, 'Старая форма активна');
+        assert(leavingIsPrevented(), 'Сохранённые в памяти данные не защищены предупреждением');
+        find(retry).click();
+        await waitFor(() => visible(find('[data-restore-recovery]')), 'Не предложен перенос');
+        assert(!visible(find('[data-draft-form]')), 'Устаревшая форма отображается после сверки');
+        const current = await history();
+        assert(current.draft.conversation_id !== previous.draft.conversation_id, 'Сервер не сменил диалог');
+        assert(!current.draft.fields.customer_name, 'Правки отправлены автоматически');
+        find('[data-restore-recovery]').click();
+        assert(find('#draft-name').value === 'Клиент после сброса', 'Правка не восстановлена');
+        assert(find('#chat-message').value === message, 'Многострочный текст не восстановлен');
+        assert((await history()).draft.revision === current.draft.revision, 'Перенос вызвал запись на сервере');
+        find('[data-draft-revert]').click();
+        fill('#chat-message', '');
+    });
+
+    await test('Правки из устаревшей вкладки можно явно отбросить', async () => {
+        fill('#draft-name', 'Устаревшая правка');
+        fill('#draft-phone', '+72220000000');
+        fill('#draft-device', 'Учебный ноутбук');
+        fill('#draft-category', 'diagnostics');
+        fill('#draft-description', 'Требуется диагностика.');
+        const previous = await history();
+        const response = await fetch('/api/chat/reset', {
+            method: 'POST', headers: { 'X-CSRF-Token': previous.csrf_token },
+        });
+        assert(response.ok, 'Не удалось имитировать смену диалога в соседней вкладке');
+        find('[data-draft-confirm]').click();
+        await waitFor(() => visible(find('[data-discard-recovery]')), 'После конфликта не предложено восстановление');
+        assert(!(await history()).draft.fields.customer_name, 'Устаревшие данные записались в новый диалог');
+        find('[data-discard-recovery]').click();
+        assert(!visible(find('[data-chat-recovery]')) && !leavingIsPrevented(), 'Данные не отброшены');
+    });
+
+    await test('Смена диалога между сохранением и подтверждением сохраняет введённые данные', async () => {
+        find('[data-chat-manual]').click();
+        fill('#draft-name', 'Тестовый клиент');
+        fill('#draft-phone', '+72220000000');
+        fill('#draft-device', 'Учебный ноутбук');
+        fill('#draft-category', 'diagnostics');
+        fill('#draft-description', 'Требуется диагностика.');
+        const previous = await history();
+        await setFaults({ confirm: [{ delay: 1 }] });
+        find('[data-draft-confirm]').click();
+        let saved;
+        const deadline = performance.now() + 3000;
+        while (performance.now() < deadline) {
+            saved = await history();
+            if (saved.draft.revision > previous.draft.revision) break;
+            await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        assert(saved?.draft.fields.customer_name === 'Тестовый клиент', 'Правки ещё не были сохранены');
+        const reset = await fetch('/api/chat/reset', {
+            method: 'POST', headers: { 'X-CSRF-Token': saved.csrf_token },
+        });
+        assert(reset.ok, 'Не удалось переключить диалог до подтверждения');
+        await waitFor(() => visible(find('[data-restore-recovery]')), 'Нет восстановления после конфликта подтверждения');
+        const current = await history();
+        assert(!current.ticket_id && !current.draft.fields.customer_name, 'В новом диалоге появились старые данные');
+        find('[data-restore-recovery]').click();
+        assert(find('#draft-name').value === 'Тестовый клиент' && find('#draft-phone').value === '+72220000000',
+            'Восстановлены не все пользовательские правки');
+        find('[data-draft-revert]').click();
+    });
+
+    await test('Граница пустого поля достигает 3:1 к обоим фонам', async () => {
+        find('[data-chat-manual]').click();
+        const canvas = color(find('.intake-chat'), 'backgroundColor');
+        const exterior = composite(color(find('.draft-card'), 'backgroundColor'), canvas);
+        const phone = find('#draft-phone');
+        const interior = composite(color(phone, 'backgroundColor'), exterior);
+        const border = color(phone, 'borderTopColor');
+        assert(contrast(border, exterior) >= 3 && contrast(border, interior) >= 3, 'Недостаточный контраст');
+    });
+
+    await test('Задержанная ошибка телефона сохраняет выбранный пользователем фокус', async () => {
+        fill('#draft-name', 'Тестовый клиент');
+        fill('#draft-phone', '123');
+        fill('#draft-device', 'Учебный ноутбук');
+        fill('#draft-category', 'diagnostics');
+        fill('#draft-description', 'Требуется диагностика.');
+        await setFaults({ draft: [{ delay: 0.45 }] });
+        const confirm = find('[data-draft-confirm]');
+        const brand = find('.site-header a');
+        const phone = find('#draft-phone');
+        confirm.focus();
+        confirm.click();
+        assert(confirm.disabled, 'Запрос не начался');
+        brand.focus();
+        await waitFor(() => !confirm.disabled && phone.getAttribute('aria-invalid') === 'true',
+            'Серверная ошибка телефона не показана');
+        assert(frame.contentDocument.activeElement === brand, 'Ошибка телефона перехватила фокус');
+        assert(phone.getAttribute('aria-describedby') === 'draft-phone-error'
+            && find('#draft-phone-error').textContent.includes('телефон'), 'Ошибка не связана с полем');
+        assert(phone.value === '123' && find('#draft-name').value === 'Тестовый клиент', 'Правки потеряны');
+        find('[data-draft-revert]').click();
+    });
+
+    await test('Ошибка телефона связана с полем, фокус возвращается к телефону', async () => {
+        fill('#draft-name', 'Тестовый клиент');
+        fill('#draft-device', 'Учебный ноутбук');
+        fill('#draft-category', 'diagnostics');
+        fill('#draft-description', 'Требуется диагностика.');
+        find('[data-draft-confirm]').click();
+        assert(find('#draft-phone-error').textContent === 'Укажите контактный телефон.', 'Нет ошибки незаполненного телефона');
+        fill('#draft-phone', '123');
+        find('[data-draft-confirm]').click();
+        const phone = find('#draft-phone');
+        await waitFor(() => phone.getAttribute('aria-invalid') === 'true', 'Телефон не помечен как ошибочный');
+        assert(frame.contentDocument.activeElement === phone, 'Фокус не вернулся к телефону');
+        assert(phone.getAttribute('aria-describedby') === 'draft-phone-error', 'Ошибка не связана с полем');
+        assert(find('#draft-phone-error').textContent.includes('телефон'), 'Нет сообщения под полем');
+        assert(find('#draft-name').value === 'Тестовый клиент', 'Значение другого поля потеряно');
+        fill('#draft-phone', '+72220000000');
+        assert(!phone.hasAttribute('aria-invalid') && !find('#draft-phone-error').textContent, 'Ошибка не очищена');
+        find('[data-draft-confirm]').click();
+        await waitFor(() => visible(find('[data-chat-success]')), 'Исправленная заявка не принята');
+        assert(!leavingIsPrevented(), 'Появилось предупреждение после подтверждения');
+    });
+
+    frame.src = '/login';
+    await test('Фокус остаётся в карточке после обычного и конечного статуса', async () => {
+        await waitFor(() => find('#login-form'), 'Форма входа не найдена');
+        fill('#username', 'ui-test');
+        fill('#password', 'synthetic-ui-test');
+        find('#login-form button').click();
+        await waitFor(() => visible(find('.ticket-open')), 'Список заявок не открылся');
+        find('.ticket-open').click();
+        const select = '[data-status-form] select';
+        const save = '[data-status-form] button';
+        for (const [value, label] of [['in_progress', 'В работе'], ['completed', 'Завершена']]) {
+            await waitFor(() => visible(find(select)) && !find(select).disabled, 'Список статусов недоступен');
+            find(select).value = value;
+            find(select).dispatchEvent(new Event('change', { bubbles: true }));
+            find(save).focus();
+            find(save).click();
+            await waitFor(() => find('dialog [data-value="status"]').textContent === label, 'Статус не обновился');
+            assert(frame.contentDocument.activeElement === find('[data-status-result]'), 'Фокус выпал из карточки');
+        }
+    });
+
+    await test('Ошибка смены статуса сохраняет фокус в карточке и позволяет повторить', async () => {
+        find('[data-detail-close]').click();
+        find('.ticket-open[data-cell="id"][aria-label="Открыть заявку №1"]').click();
+        const select = '[data-status-form] select';
+        const save = '[data-status-form] button';
+        await waitFor(() => visible(find(select)) && !find(select).disabled, 'Карточка новой заявки недоступна');
+        find(select).value = 'in_progress';
+        find(select).dispatchEvent(new Event('change', { bubbles: true }));
+        await setFaults({ status: [{ status: 503, delay: 0.4 }, { status: 409, delay: 0.4 }] });
+        find(save).focus();
+        find(save).click();
+        const error = '[data-status-error]';
+        await waitFor(() => find(error).textContent, 'Ошибка сохранения не показана');
+        assert(find('dialog').contains(frame.contentDocument.activeElement), 'Фокус покинул карточку после 503');
+        assert(!find(save).disabled, 'Повтор сохранения заблокирован');
+
+        find(save).focus();
+        find(save).click();
+        find('[data-detail-close]').focus();
+        await waitFor(() => find(error).textContent, 'Конфликт не отображён');
+        assert(frame.contentDocument.activeElement === find('[data-detail-close]'), 'Потерян выбранный вручную фокус');
+        assert(find('dialog [data-value="status"]').textContent === 'Новая', 'Ошибка изменила статус');
+        find(select).value = 'in_progress';
+        find(select).dispatchEvent(new Event('change', { bubbles: true }));
+        find(save).focus();
+        find(save).click();
+        await waitFor(() => find('dialog [data-value="status"]').textContent === 'В работе', 'Повтор не сохранил статус');
+    });
+    document.title = 'PASS — Intake AI';
+</script>
+</html>

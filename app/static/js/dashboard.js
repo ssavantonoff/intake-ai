@@ -291,6 +291,7 @@ function bindDashboard(workspace) {
         if (statusButton.disabled || savingStatus) return;
         const id = selectedId;
         const requestedStatus = statusSelect.value;
+        const hadFormFocus = statusForm.contains(document.activeElement);
         savingStatus = true;
         statusError.textContent = '';
         statusResult.textContent = 'Сохраняем статус…';
@@ -305,6 +306,9 @@ function bindDashboard(workspace) {
             if (detail.open && selectedId === id) {
                 renderDetail(updated);
                 statusResult.textContent = 'Статус обновлён.';
+                if (hadFormFocus && (document.activeElement === document.body || statusForm.contains(document.activeElement))) {
+                    statusResult.focus();
+                }
             }
             await Promise.all([refreshList(), refreshSummary()]);
         } catch (error) {
@@ -315,6 +319,11 @@ function bindDashboard(workspace) {
                 if (detail.open && selectedId === id) {
                     statusResult.textContent = '';
                     showError(statusError, error, 'Не удалось сохранить статус. Проверьте соединение и попробуйте снова.');
+                    if (hadFormFocus && document.activeElement === document.body) {
+                        const target = !detailContent.hidden ? statusError
+                            : detailFeedback.hidden ? detailClose : find('[data-detail-retry]');
+                        target.focus();
+                    }
                 }
             }
         } finally {

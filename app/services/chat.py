@@ -52,7 +52,9 @@ class ChatConflict(Exception):
 
 
 class ChatDraftInvalid(Exception):
-    pass
+    def __init__(self, message: str, *, field: str | None = None) -> None:
+        super().__init__(message)
+        self.field = field
 
 
 @dataclass(frozen=True)
@@ -254,7 +256,7 @@ class ChatService:
         if changes.get("phone") is not None:
             phone = normalize_phone(changes["phone"])
             if not phone:
-                raise ChatDraftInvalid("Укажите корректный контактный телефон.")
+                raise ChatDraftInvalid("Укажите корректный контактный телефон.", field="phone")
             changes["phone"] = phone
         if "priority" in changes and changes["priority"] is None:
             changes["priority"] = TicketPriority.UNSPECIFIED
